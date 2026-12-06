@@ -190,3 +190,25 @@ Scrublet's k: `cellgraph.scrublet` asks for round(0.5 sqrt(n_obs)) x 3 - 1 neigh
 
 brisc misses 1.3 % of Scrublet's neighbours; exact is 1.3x slower. slack 1.5 barely helps at this k (why is not
 measured).
+
+### The default n / 600 against brisc (`$R/bench4.txt`, CPUs 0, 2, 4, 6, 4 threads, load 6.6-16.9)
+
+CPU seconds (wall seconds), three repetitions, methods interleaved. The load rose during the scrub and bigh runs:
+compare CPU seconds.
+
+| input | k | brisc | exact | slack 1.5 |
+|---|---|---|---|---|
+| ln | 14 | 10.3-11.2 (2.90-3.68) | 6.6-6.7 (1.83-1.87) | 4.9-5.1 (1.36-1.46) |
+| ln | 29 | 10.5-11.0 (2.93-3.09) | 8.0-8.3 (2.22-2.31) | 6.5-6.9 (1.81-1.92) |
+| scrub | 14 | 4.4-4.6 (1.17-1.23) | 5.7-6.8 (1.59-2.59) | 4.4-5.3 (1.40-2.37) |
+| scrub | 29 | 6.0-6.3 (2.44-2.89) | 7.0-7.4 (2.90-3.12) | 5.8-6.1 (2.40-2.95) |
+| scrub | 211 | 11.1-11.5 (5.12-5.95) | 15.8-16.1 (5.75-6.28) | 13.7-14.7 (3.77-5.56) |
+| bigh | 14 | 52.3-53.4 (19.63-20.71) | 38.6-39.6 (13.28-16.36) | 27.9-28.3 (9.05-11.73) |
+| bigh | 29 | 53.6-54.0 (20.46-22.86) | 44.2-46.4 (17.50-19.61) | 33.5-34.1 (14.19-15.12) |
+
+Recall: brisc as above (scrub k 211: 0.98664); exact 1.0; slack 1.5 0.99959-0.99992.
+
+- Cell embeddings (ln, bigh): exact uses 13-41 % less CPU than brisc at k 14 and 29.
+- Scrublet's manifold: exact uses 1.1-1.5x brisc's CPU (k 211: 1.4x); slack 1.5 is level with brisc at k 14 and
+  29 and 1.2-1.3x at k 211, still with 18-33x fewer missed neighbours. Not yet faster than brisc there.
+
