@@ -177,8 +177,9 @@ brisc in the same setting (above): 14.85-15.07 s wall, 52.8-53.7 CPU s. At n / 6
 brisc on wall clock and uses 11-18 % less CPU. The best cell count was n / 400 to n / 600 on ln, n / 400 to n / 800
 on scrub, n / 600 to n / 800 on bigh: **the default is n / 600 from here on.**
 
-Scrublet's k: `cellgraph.scrublet` asks for round(0.5 sqrt(n_obs)) x 3 - 1 neighbours, 211 at 20,000 observed cells
-(scrub). 4 threads, two repetitions:
+Scrublet's k: `cellgraph.scrublet` asks for k_adj - 1 neighbours, k_adj = round(round(0.5 sqrt(n_obs)) x 3): 212 at
+20,000 observed cells (scrub). Measured at k 211, one short (the inner rounding was left out; found after the run).
+4 threads, two repetitions:
 
 | method | wall s | CPU s | recall |
 |---|---|---|---|
@@ -211,4 +212,14 @@ Recall: brisc as above (scrub k 211: 0.98664); exact 1.0; slack 1.5 0.99959-0.99
 - Cell embeddings (ln, bigh): exact uses 13-41 % less CPU than brisc at k 14 and 29.
 - Scrublet's manifold: exact uses 1.1-1.5x brisc's CPU (k 211: 1.4x); slack 1.5 is level with brisc at k 14 and
   29 and 1.2-1.3x at k 211, still with 18-33x fewer missed neighbours. Not yet faster than brisc there.
+
+### First call in a fresh process (`$R/cold.py`, 3,000 x 30, k 14, 2 threads, inside the compute image)
+
+| numba cache | import | first knn() | second knn() |
+|---|---|---|---|
+| empty (compiles) | 3.16 s | 37.76 s | 0.049 s |
+| filled by the run before | 3.12 s | 1.34 s | 0.045 s |
+
+The import is numpy, scipy and numba. The pool keeps numba's cache per node and image (`NUMBA_CACHE_DIR`), so a node
+compiles once.
 

@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "eca-neighbors"
+version = "0.0.1"
+description = "Exact k-nearest neighbours and the shared-nearest-neighbour graph for single-cell embeddings, built for the ECA project"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "BSD-3-Clause"
+dependencies = ["numpy>=1.21", "scipy>=1.7", "numba>=0.58"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.setuptools]
+packages = ["eca_neighbors"]
