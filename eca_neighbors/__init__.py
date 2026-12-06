@@ -13,7 +13,7 @@ import numpy as np
 import scipy.sparse as sp
 
 __version__ = "0.0.2"
-__all__ = ["knn", "snn"]
+__all__ = ["knn", "knn_counts", "snn"]
 
 # target rows per k-means cell (the result does not depend on it, only the time)
 CELL = 256
@@ -33,6 +33,27 @@ def knn(X, k, num_threads=None, cell=CELL):
     and any cell. Inputs far from the origin widen the float32 error bounds: still exact, slower (centre them)."""
     from . import _core
 
+    X = _checked(X, k)
+    idx, dist, _ = _core.knn(X, int(k), _threads(num_threads), int(cell))
+    return idx, dist
+
+
+def knn_counts(X, k, marked, num_threads=None, cell=CELL):
+    """For each row of X, how many of its k nearest other rows (as knn() finds them) are marked; marked: bool, one
+    per row (Scrublet: the simulated doublets). Returns int32 counts, the same for any num_threads and cell. Faster
+    than counting knn()'s indices: neighbours the bounds already place among the k nearest need no double distance."""
+    from . import _core
+
+    X = _checked(X, k)
+    marked = np.ascontiguousarray(marked, dtype=bool)
+    if marked.shape != (X.shape[0],):
+        raise ValueError("marked must hold one value per row of X")
+    counts, _ = _core.knn_counts(X, int(k), marked.view(np.uint8), _threads(num_threads), int(cell))
+    return counts
+
+
+def _checked(X, k):
+    """X as the search takes it (C-contiguous float32), refused when k or X do not fit."""
     X = np.ascontiguousarray(X, dtype=np.float32)
     if X.ndim != 2 or not 1 <= X.shape[1] <= 1024:
         raise ValueError("X must be 2-dimensional with 1 to 1024 columns")
@@ -44,8 +65,7 @@ def knn(X, k, num_threads=None, cell=CELL):
         raise ValueError("too many rows")
     if not np.isfinite(X).all() or np.abs(X).max() > 1e15:
         raise ValueError("X has NaN or infinite values, or values beyond 1e15 in magnitude")
-    idx, dist, _ = _core.knn(X, k, _threads(num_threads), int(cell))
-    return idx, dist
+    return X
 
 
 def snn(indices, prune=1 / 15):

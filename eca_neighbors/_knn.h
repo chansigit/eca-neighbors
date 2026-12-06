@@ -250,13 +250,15 @@ static double en_now(void) {
 }
 
 /* Returns 0, or -1 when out of memory. idx, dist: n x k (input order), each row's k nearest other rows nearest
- * first and their distances. stats (optional, EN_NSTATS int64): candidate pairs computed (x16 lanes, padding
+ * first and their distances; or, with idx NULL, counts: n int32, how many of each row's k nearest other rows are
+ * marked (marked: n bytes, 0 or 1), the candidates certainly among the k nearest counted without their double
+ * distance. stats (optional, EN_NSTATS int64): candidate pairs computed (x16 lanes, padding
  * included), candidates kept, threshold selections, k-means cells, pairs a prefix per row would compute, then
  * nanoseconds: setup (k-means, packing; wall), and summed over threads: bounds, search, final selection.
  * cell: target rows per k-means cell. */
 #define EN_NSTATS 9
 static int en_knn(const float *X, int n, int d, int k, int threads, int cell, int64_t *idx, double *dist,
-                  int64_t *stats) {
+                  const uint8_t *marked, int32_t *counts, int64_t *stats) {
     if (threads < 1) threads = 1;
     if (cell < 16) cell = 16;
     en_lut_init();
@@ -510,7 +512,8 @@ static int en_knn(const float *X, int n, int d, int k, int threads, int cell, in
             double t2w = en_now();
             t_m += t2w - t1w;
             /* the k nearest by the double distance among the candidates whose lower bound is within the k-th
-             * smallest upper bound */
+             * smallest upper bound; when only counted, those whose upper bound is below the k-th smallest lower
+             * bound are certainly among them */
             for (int i = 0; i < nr; i++) {
                 const int self = qid[p0 + i];
                 float *bui = bu + (size_t)i * cap, *bli = bl + (size_t)i * cap;
@@ -525,18 +528,29 @@ static int en_knn(const float *X, int n, int d, int k, int threads, int cell, in
                 if (c < k) { fail++; continue; }
                 memcpy(scr, bui, sizeof(float) * c);
                 const float tk = en_select(scr, c, k - 1);
+                float lk = -INFINITY;
+                if (!idx) {
+                    memcpy(scr, bli, sizeof(float) * c);
+                    lk = en_select(scr, c, k - 1);
+                }
                 const float *xs = X + (size_t)self * d;
-                int nbd = 0;
-                for (int e = 0; e < c; e++)
-                    if (bli[e] <= tk) {
+                int na = 0, nm = 0, nbd = 0;
+                for (int e = 0; e < c; e++) {
+                    if (bui[e] < lk) { na++; nm += marked[bii[e]]; }
+                    else if (bli[e] <= tk) {
                         band[nbd].id = bii[e];
                         band[nbd++].d = en_d64(xs, X + (size_t)bii[e] * d, d);
                     }
-                qsort(band, nbd, sizeof(en_did), en_cmp_did);
-                for (int e = 0; e < k; e++) {
-                    idx[(size_t)self * k + e] = band[e].id;
-                    dist[(size_t)self * k + e] = sqrt(band[e].d);
                 }
+                qsort(band, nbd, sizeof(en_did), en_cmp_did);
+                for (int e = 0; e < k - na; e++) {
+                    if (idx) {
+                        idx[(size_t)self * k + e] = band[e].id;
+                        dist[(size_t)self * k + e] = sqrt(band[e].d);
+                    } else
+                        nm += marked[band[e].id];
+                }
+                if (!idx) counts[self] = nm;
             }
             t_f += en_now() - t2w;
         }

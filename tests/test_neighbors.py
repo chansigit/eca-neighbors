@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 import scipy.sparse as sp
 
-from eca_neighbors import knn, snn
+from eca_neighbors import knn, knn_counts, snn
 
 
 def reference(X, k):
@@ -63,6 +63,22 @@ def test_exact_for_any_threads_and_cell_size(d, k, dup):
         )
         assert np.array_equal(idx, want_idx), (threads, cell)
         assert np.array_equal(dist, want_dist), (threads, cell)
+
+
+@pytest.mark.parametrize("d,k,dup", [(30, 29, 0), (7, 10, 60), (30, 212, 0), (3, 1499, 0)])
+def test_counts_of_marked_neighbours(d, k, dup):
+    """knn_counts = the marked rows among knn()'s neighbours (Scrublet: rows from n_obs on are simulated)."""
+    X = blobs(1500, d, seed=d + k + 1, dup=dup)
+    marked = np.arange(len(X)) >= 500
+    want = marked[reference(X, k)[0]].sum(axis=1)
+    for threads, cell in [(1, 256), (4, 64), (3, 16), (2, 100000)]:
+        got = knn_counts(X, k, marked, num_threads=threads, cell=cell)
+        assert got.dtype == np.int32 and np.array_equal(got, want), (threads, cell)
+    X[::2] = X[0]  # 750 duplicates
+    want = marked[reference(X, k)[0]].sum(axis=1)
+    assert np.array_equal(knn_counts(X, k, marked, num_threads=4, cell=64), want)
+    with pytest.raises(ValueError):
+        knn_counts(X, k, marked[:-1])
 
 
 def test_far_from_the_origin_still_exact():
