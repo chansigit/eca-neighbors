@@ -12,6 +12,6 @@ IMG=${BUILD_IMG:-$OUT/python$PY-trixie.sif}
 apptainer exec --cleanenv --bind "$T,$OUT" "$IMG" bash -euo pipefail -c "
   python -m venv $T/venv && $T/venv/bin/pip install -q build auditwheel patchelf
   cd $T/src && $T/venv/bin/python -m build --wheel --outdir $T/dist . > $T/build.log 2>&1 || { tail -40 $T/build.log; exit 1; }
-  $T/venv/bin/auditwheel repair -w $OUT $T/dist/*.whl
+  PATH=$T/venv/bin:\$PATH auditwheel repair -w $OUT $T/dist/*.whl
 "
 echo "built from $SHA:"; sha256sum "$OUT"/eca_neighbors-*cp${PY/./}*.whl
