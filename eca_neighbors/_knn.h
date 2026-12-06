@@ -385,6 +385,9 @@ static int en_knn(const float *X, int n, int d, int k, int threads, int cell, in
         }
     }
     const int B = ((2 * (k + 1) + 64) + 15) / 16 * 16, cap = B + 2 * EN_W; /* buffer: tighten past B */
+    int maxg = 1; /* groups of 16 rows in the largest cell */
+    for (int c = 0; c < C; c++)
+        if ((cnum[c] + EN_W - 1) / EN_W > maxg) maxg = (cnum[c] + EN_W - 1) / EN_W;
     const float mcf = (float)mc;
     int64_t s_pairs = 0, s_kept = 0, s_sel = 0, fail = 0, s_need = 0;
     double t_b = 0, t_m = 0, t_f = 0;
@@ -400,7 +403,9 @@ static int en_knn(const float *X, int n, int d, int k, int threads, int cell, in
         float *L = en_alloc(sizeof(float) * 256 * (size_t)ngc * EN_W);
         en_key *ord = malloc(sizeof(en_key) * C);
         en_did *band = malloc(sizeof(en_did) * cap);
-        if (!bu || !bl || !scr || !tau || !bi || !cnt || !L || !ord || !band) fail++;
+        int *nrow = malloc(sizeof(int) * 256), *nkey = malloc(sizeof(int) * 256), *srow = malloc(sizeof(int) * 256);
+        int *hist = malloc(sizeof(int) * (maxg + 1));
+        if (!bu || !bl || !scr || !tau || !bi || !cnt || !L || !ord || !band || !nrow || !nkey || !srow || !hist) fail++;
 #pragma omp for schedule(dynamic, 1)
         for (int bb = 0; bb < nblk; bb++) {
             if (fail) continue;
@@ -420,19 +425,31 @@ static int en_knn(const float *X, int n, int d, int k, int threads, int cell, in
                     float w[2 * EN_R * 8];
                     en_dist(q, nq, CP + (size_t)g * d * EN_W, CPN + g * EN_W, d, o);
                     for (int j = 0; j < 2 * EN_R; j++) _mm256_storeu_ps(w + 8 * j, o[j]);
-                    for (int r = 0; r < EN_R && t0 + r < nr; r++)
-                        for (int l = 0; l < EN_W && g * EN_W + l < C; l++) {
-                            double lo = (double)w[r * EN_W + l] - mc * ((double)nq[r] + (double)CPN[g * EN_W + l]);
-                            L[(size_t)(t0 + r) * ngc * EN_W + g * EN_W + l] = en_down(lo > 0 ? sqrt(lo) : 0);
+                    /* en_down(sqrt(max(w - mc (|q|^2 + |c|^2), 0))) four lanes at a time, the same values as the
+                     * scalar expression; the padding lanes past C are written and never read */
+                    for (int r = 0; r < EN_R && t0 + r < nr; r++) {
+                        const __m256d nqr = _mm256_set1_pd((double)nq[r]), mcv = _mm256_set1_pd(mc);
+                        float *Lr = L + (size_t)(t0 + r) * ngc * EN_W + g * EN_W;
+                        for (int h = 0; h < EN_W; h += 4) {
+                            __m256d cn = _mm256_cvtps_pd(_mm_loadu_ps(CPN + g * EN_W + h));
+                            __m256d lo = _mm256_sub_pd(_mm256_cvtps_pd(_mm_loadu_ps(w + r * EN_W + h)),
+                                                       _mm256_mul_pd(mcv, _mm256_add_pd(nqr, cn)));
+                            __m256d s = _mm256_sqrt_pd(_mm256_max_pd(lo, _mm256_setzero_pd()));
+                            __m128 f = _mm256_cvtpd_ps(s);
+                            __m256 gt = _mm256_castpd_ps(_mm256_cmp_pd(_mm256_cvtps_pd(f), s, _CMP_GT_OQ));
+                            __m128 m = _mm_shuffle_ps(_mm256_castps256_ps128(gt), _mm256_extractf128_ps(gt, 1), 0x88);
+                            /* rounded above: the float below (f > 0 there, so one less in its bits) */
+                            _mm_storeu_ps(Lr + h, _mm_castsi128_ps(_mm_add_epi32(_mm_castps_si128(f), _mm_castps_si128(m))));
                         }
+                    }
                 }
             }
             for (int c = 0; c < C; c++) {
-                double s = 0;
-                for (int r = 0; r < nr; r++) s += L[(size_t)r * ngc * EN_W + c];
-                ord[c].key = s;
+                ord[c].key = 0;
                 ord[c].c = c;
             }
+            for (int r = 0; r < nr; r++) /* row by row: each sum in the same order, read along L's rows */
+                for (int c = 0; c < C; c++) ord[c].key += L[(size_t)r * ngc * EN_W + c];
             qsort(ord, C, sizeof(en_key), en_cmp_key);
             for (int r = 0; r < nr; r++) {
                 cnt[r] = 0;
@@ -443,32 +460,49 @@ static int en_knn(const float *X, int n, int d, int k, int threads, int cell, in
             for (int oi = 0; oi < C; oi++) {
                 const int b = ord[oi].c, nb = cnum[b];
                 const double *rb = rho + co[b];
-                for (int t0 = 0; t0 < nr; t0 += EN_R) {
-                    int need = 0;
-                    for (int r = 0; r < EN_R && t0 + r < nr; r++) {
-                        int i = t0 + r;
-                        if (tau[i] == FLT_MAX) { need = nb; s_need += nb; continue; }
+                /* each row's prefix of b in groups of 16 rows: those with rho >= |q - c_b| - r (all of b while the
+                 * row has no tau yet); a cell entirely beyond r needs no search. The rows that need any, by groups
+                 * needed, most first (counting sort, stable): tiles of 6 rows with similar needs. */
+                int nn = 0, top = 0;
+                for (int i = 0; i < nr; i++) {
+                    int lo = nb;
+                    if (tau[i] != FLT_MAX) {
                         /* a row x of b with |q - c_b| - rho_x > sqrt(tau) is farther than tau: skipped */
                         double bound = (double)L[(size_t)i * ngc * EN_W + b] - sqrt((double)tau[i]) * (1 + 1e-6);
-                        int lo = 0, hi = nb; /* rows with rho >= bound: a prefix */
-                        while (lo < hi) {
-                            int mid = (lo + hi) / 2;
-                            if (rb[mid] >= bound) lo = mid + 1;
-                            else hi = mid;
-                        }
-                        if (lo > need) need = lo;
-                        s_need += lo;
+                        int hi = nb;
+                        lo = 0;
+                        if (bound <= rb[0])
+                            while (lo < hi) { /* rows with rho >= bound: a prefix */
+                                int mid = (lo + hi) / 2;
+                                if (rb[mid] >= bound) lo = mid + 1;
+                                else hi = mid;
+                            }
                     }
-                    if (!need) continue;
+                    s_need += lo;
+                    if (lo) {
+                        int gk = (lo + EN_W - 1) / EN_W;
+                        nrow[nn] = i;
+                        nkey[nn++] = gk;
+                        if (gk > top) top = gk;
+                    }
+                }
+                if (!nn) continue;
+                memset(hist, 0, sizeof(int) * (top + 1));
+                for (int j = 0; j < nn; j++) hist[nkey[j]]++;
+                for (int g = top, pos = 0; g >= 1; g--) { int c = hist[g]; hist[g] = pos; pos += c; }
+                for (int j = 0; j < nn; j++) srow[hist[nkey[j]]++] = j;
+                for (int t0 = 0; t0 < nn; t0 += EN_R) {
                     const float *q[EN_R];
                     float nq[EN_R], th[EN_R];
+                    int rows[EN_R];
                     for (int r = 0; r < EN_R; r++) {
-                        int ok = t0 + r < nr;
-                        q[r] = ok ? Q + (size_t)(p0 + t0 + r) * d : en_zero_row;
-                        nq[r] = ok ? QN[p0 + t0 + r] : 0;
-                        th[r] = ok ? tau[t0 + r] : -FLT_MAX;
+                        int ok = t0 + r < nn;
+                        rows[r] = ok ? nrow[srow[t0 + r]] : -1;
+                        q[r] = ok ? Q + (size_t)(p0 + rows[r]) * d : en_zero_row;
+                        nq[r] = ok ? QN[p0 + rows[r]] : 0;
+                        th[r] = ok ? tau[rows[r]] : -FLT_MAX;
                     }
-                    const int g1 = cg0[b] + (need + EN_W - 1) / EN_W;
+                    const int g1 = cg0[b] + nkey[srow[t0]];
                     s_pairs += (int64_t)(g1 - cg0[b]) * EN_R * EN_W;
                     const __m256 two = _mm256_set1_ps(2.0f), mv = _mm256_set1_ps(mcf);
                     for (int g = cg0[b]; g < g1; g++) {
@@ -483,7 +517,7 @@ static int en_knn(const float *X, int n, int d, int k, int threads, int cell, in
                             int m0 = _mm256_movemask_ps(_mm256_cmp_ps(l0, tv, _CMP_LE_OQ));
                             int m1 = _mm256_movemask_ps(_mm256_cmp_ps(l1, tv, _CMP_LE_OQ));
                             if (!(m0 | m1)) continue;
-                            const int i = t0 + r;
+                            const int i = rows[r];
                             float *bui = bu + (size_t)i * cap, *bli = bl + (size_t)i * cap;
                             int32_t *bii = bi + (size_t)i * cap;
                             if (m0)
@@ -554,7 +588,7 @@ static int en_knn(const float *X, int n, int d, int k, int threads, int cell, in
             }
             t_f += en_now() - t2w;
         }
-        free(bu); free(bl); free(scr); free(tau); free(bi); free(cnt); free(L); free(ord); free(band);
+        free(bu); free(bl); free(scr); free(tau); free(bi); free(cnt); free(L); free(ord); free(band); free(nrow); free(nkey); free(srow); free(hist);
     }
     if (stats) {
         int64_t st[EN_NSTATS] = {s_pairs, s_kept, s_sel, C, s_need, (int64_t)(t_setup * 1e9), (int64_t)(t_b * 1e9),

@@ -15,8 +15,9 @@ import scipy.sparse as sp
 __version__ = "0.0.2"
 __all__ = ["knn", "knn_counts", "snn"]
 
-# target rows per k-means cell (the result does not depend on it, only the time)
-CELL = 256
+# target rows per k-means cell (the result does not depend on it, only the time): 512 is at most 5 % above the
+# best cell size on every input measured (docs/experiments.md, 0.0.2)
+CELL = 512
 
 
 def _threads(num_threads):

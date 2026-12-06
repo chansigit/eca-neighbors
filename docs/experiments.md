@@ -23,7 +23,81 @@ Machine: the session's allocation on sh02-06n71 (Intel Xeon Gold 5118, 2.3 GHz, 
 with other jobs: the load is printed with every line. CPU seconds (process time) are the stable number; wall clock
 moves with the load.
 
-## The method
+## 0.0.2: eca-doublet's search, in C (2026-12-06)
+
+Owner 2026-12-06: "要把它的做法搬到 eca-neighbors". Scripts and outputs in
+`$GROUP_SCRATCH/chensj16/eca/runs/eca-neighbors-20261206/` (`$R2`); `$R2/v001/` is 0.0.1 frozen. Machine: dev
+partition, sh04-18n31 (AMD EPYC 8224P, 4 CPUs of the job, load 0-3), 4 threads, CPU seconds (two repetitions agree
+within 0.02 s unless a range is given). Every run returned exactly the neighbours of `$R/truth.py`.
+
+**The search** (eca-doublet's `knn_count.h`, now `_knn.h`):
+1. k-means cells: C = n / cell, 4 Lloyd iterations on a sample of 32 C rows (seeded), centres as means, then every
+   row assigned. Rows sorted by cell, within a cell by distance to the centre (rho), largest first.
+2. Blocks of up to 256 rows of one cell. Per block, a lower bound of every row's distance to every centre (float32
+   AVX2 distances minus their error bound, rounded down); the cells are visited in order of the bounds summed over
+   the block's rows.
+3. Per cell and row: the triangle prefix (rows with rho >= bound - r, r the row's current k-th distance; a cell whose
+   nearest row is beyond r is skipped). Distances in float32 AVX2 tiles of 6 rows x 16 candidates,
+   (|q|^2 + |x|^2) - 2 q.x with the error bound (4 d + 8) 2^-24 (|q|^2 + |x|^2) per pair: every candidate whose lower
+   bound is below r is kept, in a buffer per row tightened by selection when it fills.
+4. The band (lower bound <= the k-th smallest upper bound) is ranked by the squared distance summed in double over
+   the float32 values, ties to the lower row; distances = square roots. `knn_counts` counts the candidates whose
+   upper bound is below the k-th smallest lower bound without their double distance.
+
+Exact by that definition, and the same for any number of threads and cell size (tests: 1-4 threads, cell 16-100000).
+Against 0.0.1: the same indices on all five input/k pairs below, and the same distances bit for bit on ln k 14 and 29
+(`$R2/distcmp.py`).
+
+**Steps, kept and rejected** (CPU s, 4 threads; 0.0.1 in the same jobs):
+
+| step | ln k 14 | ln k 29 | bigh k 14 | bigh k 29 | scrub k 212 |
+|---|---|---|---|---|---|
+| 0.0.1 (numba) | 3.75-3.80 | 4.91-5.32 | 23.1-23.5 | 27.8-28.3 | 9.44-9.48 |
+| straight port, cell 256 (`$R2/bench5.txt`) | 5.11-5.13 | 5.70-5.90 | 40.1 | 42.6 | 6.24-6.33 |
+| + rows sorted into tiles, far cells skipped, cell 1024 (`stats6.txt`) | 3.46 | 4.20 | 19.7 | 22.7 | 6.62 (cell 256: 6.05) |
+| + vectorized cell bounds, cell 512 (`stats7.txt`, kept) | 3.11 | 3.76 | 17.7 | 20.4 | 5.97 (cell 256: 5.80) |
+
+- **Straight port: rejected as is.** Slower than 0.0.1 except at k 212. Its counters (`$R2/stats5.py`): a tile of
+  6 rows computed the longest of their six prefixes (bigh k 14: 35,221 pairs per row where the rows' own prefixes
+  needed 22,595; 1.25-1.85x over the inputs), and the cell bounds cost 13.4 s of bigh's 40 at cell 256 (a scalar sqrt and float rounding per row
+  and centre).
+- **Rows sorted into tiles by prefix length** (in groups of 16, counting sort, before the tiles) and **far cells
+  skipped** (no binary search when a cell's nearest row is beyond r): pairs per row 1.04-1.25x the needed ones (bigh
+  k 14: 25,404 at cell 256). Kept.
+- **Vectorized cell bounds** (four lanes of double sqrt and rounding, the same values bit for bit; the summed bounds
+  accumulated row by row, the same sums): bounds 8.0-8.6x cheaper (bigh cell 256: 13.2 -> 1.64 s, cell 1024: 3.27 ->
+  0.38 s). Kept.
+- **Smaller cells** for the straight port (`bench5.txt`, ln k 14): cell 64 11.4 s, 128 7.0 s. Rejected.
+
+**Cell size** (`stats7.txt`, CPU s; the result does not depend on it):
+
+| cell | ln k 14 | ln k 29 | bigh k 14 | bigh k 29 | scrub k 212 | knn_counts scrub k 212 |
+|---|---|---|---|---|---|---|
+| 128 | | | | | 6.23 | 4.75 |
+| 256 | 3.29 | 3.86-3.89 | 20.9 | 23.5 | 5.80 | 4.35 |
+| 512 | **3.11** | **3.76** | 17.7 | 20.4 | 5.97 | 4.54 |
+| 1024 | 3.22 | 3.93 | **16.9** | **19.8** | 6.55 | 5.11 |
+| 2048 | 3.71 | | 17.7 | 21.0 | | |
+
+Default 512: at most 5 % above the best cell size on every input (bigh k 14 +5.0 %, k 29 +2.7 %, scrub +2.9 %,
+knn_counts +4.4 %).
+Larger cells mean fewer bounds but longer prefixes and more candidates kept per row.
+
+**knn_counts against eca-doublet's own count** (same job, scrub k 212, 20,000 observed + 40,000 simulated rows,
+counts checked against the exact neighbours: 0 rows differ for both): eca-neighbors 4.35 CPU s (1.10 s wall) at cell
+256, 4.54 (1.14) at the default 512; eca-doublet's `sim_neighbor_counts` (c2ecc80, cell 256) 4.77-4.78 (1.20-1.21).
+The difference is the sorted tiles (33,741 pairs per row against eca-doublet's 38,974). knn() itself spends 1.45 s
+more on the same input, in the double distances of the band.
+
+**Duplicates and rows far from the origin.** The straight port overran a row's candidate buffer when the float32
+bounds could not drop any candidate (1,000 copies of one row; rows near 3,000 from the origin): MALLOC_CHECK_ aborts.
+eca-doublet ae1aeba had the same (reported; fixed there in c2ecc80). Fix: when more candidates survive than the
+buffer can take, the k + 1 nearest by double (distance, row) are kept and the rest dropped. Tests for both.
+
+**First call in a fresh process** (`$R2/cold2.py`, 3,000 x 30, k 14, 2 threads, compute image, session node at load
+22): import (numpy, scipy) 1.9 s, first knn() 0.03-0.04 s, second 0.02-0.03 s. No compilation: numba is gone.
+
+## The method of 0.0.1 (numba; replaced by eca-doublet's search in 0.0.2, next section)
 
 1. k-means index (C = n / 600 cells, 4 iterations on a sample of 64 C rows, then one assignment of all rows; n / 200
    until the measurements below).
