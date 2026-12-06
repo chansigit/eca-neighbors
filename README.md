@@ -1,19 +1,27 @@
 # eca-neighbors
 
 Exact k-nearest neighbours and Seurat's shared-nearest-neighbour graph for cells x dimensions embeddings (PCA,
-Harmony), on the CPU, in numba.
+Harmony), on the CPU, in C (AVX2, OpenMP).
 
 ```python
 from eca_neighbors import knn, snn
 
-idx, dist = knn(X, 15)              # exact; rows x k int64 and float64, sorted, ties by index
-idx, dist = knn(X, 15, slack=1.5)   # approximate, faster
+idx, dist = knn(X, 15)              # rows x k, int64 and float64, nearest first, ties by index
 graph = snn(idx)                    # Jaccard of the neighbour sets (each with the cell itself), pruned below 1/15
 ```
 
-- **Exact at `slack=1`** (the default), up to float32 rounding of distances within ~1e-5 of each other.
-- **The same result for any number of threads**: `num_threads` defaults to the CPUs of the process's affinity mask.
-- **Method:** a k-means inverted-file index, pruned by the Voronoi half-space bound between cells and the triangle bound within a cell.
-- **Numbers:** measured against brisc's IVF search in [docs/experiments.md](docs/experiments.md).
+- **Exact:** nearest by the squared distance summed in double over the float32 values, ties to the lower row; the
+  distances are its square roots. Rows far from the origin widen the float32 error bounds: still exact, slower.
+- **The same result for any number of threads** and any `cell` size: `num_threads` defaults to the CPUs of the
+  process's affinity mask.
+- **Method** (since 0.0.2, the search of eca-doublet): k-means cells; the cells and, within a cell, the rows the bounds
+  from the cell centres and the triangle inequality cannot rule out are compared in float32 AVX2 tiles (6 rows x 16
+  candidates) with an error bound per pair; the candidates the bounds cannot separate are ranked in double.
+- **Numbers:** against brisc's IVF search and 0.0.1 (numba) in [docs/experiments.md](docs/experiments.md).
+- **Needs** an x86-64 CPU with AVX2 and FMA (x86-64-v3).
 
-Tests: `python -m pytest tests` (needs numpy, scipy, numba).
+Install a wheel from the [releases](https://github.com/chansigit/eca-neighbors/releases), or build one:
+`OUT=<dir> bash build-wheel.sh 3.12` (apptainer, python:3.12-trixie). From source: `pip install .` (a C compiler
+with OpenMP, Cython >= 3, numpy).
+
+Tests: `python -m pytest tests` (numpy, scipy).

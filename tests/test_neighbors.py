@@ -1,4 +1,5 @@
-"""eca_neighbors against brute force: exact at slack 1, the same result on any number of threads, Seurat's SNN."""
+"""eca_neighbors against an exact reference: the same neighbours and distances, bit for bit, for any number of
+threads and any cell size; duplicates and ties; Seurat's SNN."""
 
 import numpy as np
 import pytest
@@ -7,59 +8,78 @@ import scipy.sparse as sp
 from eca_neighbors import knn, snn
 
 
-def brute(X, k):
-    from scipy.spatial.distance import cdist
+def reference(X, k):
+    """Each row's k nearest other rows by the squared distance summed in double over the dimensions in order, ties
+    by index; the distances are its square roots."""
+    X64 = np.asarray(X, np.float32).astype(np.float64)
+    n = len(X64)
+    idx = np.empty((n, k), np.int64)
+    dist = np.empty((n, k))
+    for i in range(n):
+        s = np.zeros(n)
+        for t in range(X64.shape[1]):
+            s = s + (X64[i, t] - X64[:, t]) ** 2
+        s[i] = np.inf
+        o = np.lexsort((np.arange(n), s))[:k]
+        idx[i], dist[i] = o, np.sqrt(s[o])
+    return idx, dist
 
-    d = cdist(np.asarray(X, np.float64), np.asarray(X, np.float64))
-    np.fill_diagonal(d, np.inf)
-    order = np.lexsort((np.broadcast_to(np.arange(len(X)), d.shape), d), axis=1)[:, :k]
-    return order, np.take_along_axis(d, order, 1)
 
-
-def blobs(n, d, seed=0):
+def blobs(n, d, seed=0, dup=0):
     rng = np.random.default_rng(seed)
     centres = rng.normal(scale=6, size=(12, d))
     X = centres[rng.integers(12, size=n)] + rng.normal(size=(n, d)) * rng.uniform(
         0.3, 2, size=(n, 1)
     )
-    return X.astype(np.float32)
+    X = X.astype(np.float32)
+    if dup:  # exact duplicates and points on a grid: ties at the k-th distance
+        X[rng.integers(0, n, dup)] = X[rng.integers(0, n, dup)]
+        X[:dup] = np.round(X[:dup])
+    return X
 
 
-@pytest.mark.parametrize("d", [1, 7, 30])
-@pytest.mark.parametrize("k", [1, 5, 29])
-def test_exact_against_brute_force(d, k):
-    X = blobs(1500, d, seed=d + k)
-    idx, dist = knn(X, k, cells=12)
-    want_idx, want_dist = brute(X, k)
-    assert (
-        idx.dtype == np.int64 and dist.dtype == np.float64 and idx.shape == (len(X), k)
-    )
-    np.testing.assert_allclose(dist, want_dist, rtol=1e-5, atol=1e-6)
-    # the same neighbours wherever the k-th distance is not tied within float32 rounding
-    clear = (
-        want_dist[:, -1] * (1 + 1e-5)
-        < np.sort(brute(X, min(k + 1, len(X) - 1))[1], 1)[:, -1]
-    )
-    assert clear.mean() > 0.9
-    assert all(set(a) == set(b) for a, b in zip(idx[clear], want_idx[clear]))
-    assert (np.diff(dist, axis=1) >= 0).all() and not (
-        idx == np.arange(len(X))[:, None]
-    ).any()
+@pytest.mark.parametrize(
+    "d,k,dup",
+    [
+        (1, 1, 0),
+        (1, 10, 40),
+        (7, 5, 0),
+        (7, 29, 60),
+        (30, 1, 0),
+        (30, 29, 40),
+        (50, 212, 0),
+        (3, 1499, 0),
+    ],
+)
+def test_exact_for_any_threads_and_cell_size(d, k, dup):
+    X = blobs(1500, d, seed=d + k, dup=dup)
+    want_idx, want_dist = reference(X, k)
+    for threads, cell in [(1, 256), (4, 64), (3, 16), (2, 100000)]:
+        idx, dist = knn(X, k, num_threads=threads, cell=cell)
+        assert (
+            idx.dtype == np.int64
+            and dist.dtype == np.float64
+            and idx.shape == (len(X), k)
+        )
+        assert np.array_equal(idx, want_idx), (threads, cell)
+        assert np.array_equal(dist, want_dist), (threads, cell)
 
 
-def test_the_same_for_any_number_of_threads():
-    X = blobs(4000, 30, seed=3)
-    one = knn(X, 15, num_threads=1)
-    for t in (2, 3, 4):
-        other = knn(X, 15, num_threads=t)
-        assert np.array_equal(one[0], other[0]) and np.array_equal(one[1], other[1])
+def test_far_from_the_origin_still_exact():
+    X = blobs(800, 10, seed=9) + np.float32(3000)
+    assert all(np.array_equal(a, b) for a, b in zip(knn(X, 15), reference(X, 15)))
 
 
-def test_slack_trades_a_little_recall():
-    X = blobs(3000, 30, seed=5)
-    want = brute(X, 10)[1][:, -1:]
-    _, dist = knn(X, 10, slack=2.0)
-    assert (dist <= want * (1 + 1e-5)).mean() > 0.99
+def test_many_duplicates_beyond_the_candidate_buffer():
+    """1,000 copies of one row (cells with no counts in the selected genes project onto one point) among 1,000 others:
+    more ties than the candidate buffer holds."""
+    X = blobs(2000, 8, seed=11)
+    X[::2] = X[0]
+    for k in (1, 10, 100):
+        want = reference(X, k)
+        for threads, cell in [(1, 256), (4, 32)]:
+            got = knn(X, k, num_threads=threads, cell=cell)
+            assert np.array_equal(got[0], want[0]) and np.array_equal(got[1], want[1]), (k, threads, cell)
 
 
 def test_duplicates_tie_by_index_and_bad_input():
@@ -69,12 +89,19 @@ def test_duplicates_tie_by_index_and_bad_input():
     copies = (np.arange(150) // 3)[:, None] * 3 + np.arange(3)
     assert all(set(i) == set(c) - {r} for r, (i, c) in enumerate(zip(idx, copies)))
     assert knn(X[:2], 1)[0].tolist() == [[1], [0]]
-    with pytest.raises(ValueError):
-        knn(X[:5], 5)
-    with pytest.raises(ValueError):
-        knn(np.full((5, 2), np.nan), 2)
-    with pytest.raises(ValueError):
-        knn(X, 2, slack=0.5)
+    idx, _ = knn(np.zeros((50, 3), np.float32), 7)
+    assert np.array_equal(idx[0], np.arange(1, 8)) and np.array_equal(
+        idx[30], np.arange(7)
+    )
+    for bad in [
+        (X[:5], 5),
+        (X[:5], 0),
+        (np.full((5, 2), np.nan), 2),
+        (np.zeros((5, 1025)), 2),
+        (np.zeros(5), 2),
+    ]:
+        with pytest.raises(ValueError):
+            knn(*bad)
 
 
 def test_snn_is_seurats_jaccard():

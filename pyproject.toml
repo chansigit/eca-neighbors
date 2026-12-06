@@ -1,18 +1,21 @@
 [build-system]
-requires = ["setuptools>=64", "wheel"]
+requires = ["setuptools>=64", "wheel", "Cython>=3.0", "numpy>=2.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "eca-neighbors"
-version = "0.0.1"
+version = "0.0.2"
 description = "Exact k-nearest neighbours and the shared-nearest-neighbour graph for single-cell embeddings, built for the ECA project"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "BSD-3-Clause"
-dependencies = ["numpy>=1.21", "scipy>=1.7", "numba>=0.58"]
+dependencies = ["numpy>=1.21", "scipy>=1.7"]
 
 [project.optional-dependencies]
 test = ["pytest"]
 
 [tool.setuptools]
 packages = ["eca_neighbors"]
+
+[tool.setuptools.package-data]
+"eca_neighbors" = ["*.pyx", "*.h"]
