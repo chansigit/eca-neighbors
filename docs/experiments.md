@@ -1,0 +1,192 @@
+# Experiments
+
+Every experiment, kept or rejected, with its numbers. Scripts and outputs are in
+`$GROUP_SCRATCH/chensj16/eca/runs/eca-neighbors-20261205/` (abbreviated `$R` below).
+
+## Inputs and how they are measured
+
+| name  | rows    | dims | what |
+|-------|---------|------|------|
+| ln    | 122,695 | 30   | PCA of Lymph_Node (TS-clean), the cross-sample PCA of a real run |
+| scrub | 60,000  | 30   | Scrublet's manifold for 20,000 PBMC68k cells: observed cells + 40,000 simulated doublets on the observed cells' PCs |
+| bigh  | 411,827 | 30   | Harmony-corrected PCA of five TS-clean organs (95 samples) |
+
+`$R/build_data.py` builds scrub and bigh. `$R/truth.py` computes exact neighbours in float64 (blocked GEMM, ties by
+index) for every row (ln, scrub) or a seeded sample (bigh). Recall = fraction of returned neighbours whose distance is
+within the true k-th distance (`$R/bench.py`); "ids" = fraction of the true neighbour IDs returned. Both agree in
+every run below.
+
+brisc = `cellgraph._knn` (what the kernels use today): a faiss IndexIVFFlat-like search, C = ceil(min(4 sqrt(n),
+n / 100)) cells, 64 cells probed, 2 k-means iterations. It is approximate.
+
+Machine: the session's allocation on sh02-06n71 (Intel Xeon Gold 5118, 2.3 GHz, AVX-512, no hyperthreading), shared
+with other jobs: the load is printed with every line. CPU seconds (process time) are the stable number; wall clock
+moves with the load.
+
+## The method
+
+1. k-means index (C = n / 600 cells, 4 iterations on a sample of 64 C rows, then one assignment of all rows; n / 200
+   until the measurements below).
+2. Rows sorted by cell; within a cell by distance to its centroid, largest first (rho).
+3. Queries in blocks of 256 rows of one cell. For each candidate cell b, the Voronoi half-space bound
+   (distance from the query to the bisector between its cell and b) skips b when it exceeds the current k-th
+   distance r. For a cell that passes, the triangle bound |q - c_b| - rho_x <= r gives a prefix of the cell's rows
+   (rho sorted descending) that can contain a neighbour; only that prefix is computed.
+4. Distances by a register-blocked kernel (4 queries x 3 dimensions per pass, dimensions padded to a multiple of 3),
+   heaps of k + 2 per query, final exact float64 distances and sort (ties by index).
+
+slack s >= 1 divides the bounds by s (s = 1 exact; s > 1 skips cells and rows that can hold a neighbour only near the
+k-th distance).
+
+## Kernel micro-benchmarks (one thread, ns per query-point pair)
+
+- **numba `np.dot` (sgemm) per block** (`$R/mk2.py`): 11.15 ns at 4 queries x 100 points, 4.08 at 16, 1.84-1.97 at
+  64-100, 1.33 at 256 x 512. A hand-written transposed loop: 3.1-3.9 ns at every size. Small blocks dominate the
+  search, so sgemm per block is out.
+- **Register-blocked shapes** (`$R/mk3.py`, `$R/mk8.py`): 4 queries x 3 dimensions per pass is the package's `_dots`.
+- **Panel-packed kernels** (`$R/mk9.py`, points in panels of L lanes, Q queries per pass, scalar accumulators):
+  8.7-16.0 ns against `_dots`' 1.3-2.1 ns at p = 64-600; LLVM did not vectorise them. Rejected. (A 6-query shape
+  corrupted the heap: 256 queries are not a multiple of 6.)
+- **`_dots` and `_scan` alone** (`$R/mk4.py`): `_dots` 1.5-2.2 ns; `_scan` 1.7-2.7 ns when no pair enters a heap, 11-27
+  ns when every pair does. Heap insertions are what cost: prune before computing, not after.
+- **Cache misses** (`$R/mk7.py`, cells spread over a 122k-column array against one hot cell): 2.60 vs 1.54 ns at 8
+  points per cell, 1.85 vs 1.57 at 36, 1.71 vs 1.53 at 100. Small.
+
+## Index
+
+- First version (all rows in every k-means iteration, `$R/prof.py`, 4 threads, bigh k 29): k-means 19.8 CPU s / 10.4-11.1
+  s wall of a 43-45 s wall total; search 54.7 CPU s / 29.6 s wall, 33,717 pairs per query. ln: k-means 0.9 s wall,
+  search 4.4 s.
+- k-means trained on a seeded sample of 64 C rows, then one assignment of every row (`$R/kmt.py`, bigh, 2,059 cells):
+  sampling 0.02 s, training assignments 1.02 s (1 CPU) / 0.63 s (4), assignment of all rows 3.15 s / 2.28 s (did not
+  scale: one scratch array shared by the threads). Index 10.4-11.1 s -> 3.3-4.5 s wall; pairs per query 33,717 ->
+  34,094 (+1 %).
+- Assignment chunked over centroids (128 at a time, so the 4 output rows stay in L1) with scratch per group of rows:
+  all rows 2.57 s (1 CPU) / 0.88-1.39 s (4). `numba.get_thread_id` for per-thread scratch disables numba's cache, so
+  the scratch is per group instead.
+- Stage times after this, bigh k 29, 4 threads, before the triangle bound (`$R/prof2.py`): index 3.3-3.7 s, search
+  15.4-18.0 s, finish 0.85-0.89 s; 34,094 pairs per query exact, 13,805 at slack 1.5.
+
+## How much an exact search must compare
+
+- **Voronoi bound** (`$R/exp_bound.py`, bigh, final k-th distance): with C = 1,000 a query needs on average 70 cells,
+  31,840 points (7.7 % of n; p90 59,804); with C = 4,118, 259 cells and 28,044 points (6.8 %). Using the half-spaces of
+  the 2, 4, 8 nearest centroids instead of the own one: 28,171, 25,103, 23,059 points (C = 1,000). Not done: 8
+  half-spaces per cell cost more than the 28 % they save.
+- **Triangle bound** (`$R/exp_rho.py`): of the points in the cells that pass, those with |q - c_b| - rho_x <= r: 65 %
+  (bigh, k 29), 56 % (ln, k 29), 70 % (scrub, k 14). The lower side alone (rho_x >= |q - c_b| - r) keeps the same
+  (28,686 vs 28,679 on bigh): one-sided prefix scan of rows sorted by rho descending.
+
+## Triangle bound in the search (exact, k 29, pairs per query)
+
+| version | ln | bigh |
+|---|---|---|
+| Voronoi only | 16,614 | 34,094 |
+| triangle bound with one prefix per group of queries (largest need) | 13,105 | 28,183 |
+| prefix per query, candidates sorted by need, groups of 32 | 9,857 (-41 %) | 22,389 (-34 %) |
+
+ln: CPU 9.6-9.9 s -> 9.4-9.6 s at 4 threads (`$R/grid.py`); bigh wall 30.2 -> 29.4 s on a loaded node.
+
+## Settings (`$R/grid.py`, ln k 29, 4 threads, two interleaved repetitions)
+
+| setting | CPU s | pairs/query | recall |
+|---|---|---|---|
+| default | 9.39-9.46 | 9,857 | 1.0 |
+| iterations 2 | 9.02-9.11 | 10,076 | 1.0 |
+| cells n / 100 (1,227) | 13.30-13.40 | 9,296 | 1.0 |
+| slack 1.5 | 7.18-7.21 | 5,496 | 0.99979 |
+
+(The grid also set `_SUB` 16 and 64 through the module, which changes nothing: numba compiles module constants
+into the kernels, so those rows were the default again. Not measured.) Defaults kept; iterations 2 saves 0.3-0.4 s here but adds 2 % pairs, so it would lose on larger inputs.
+
+Fewer k-means cells (`$R/grid.py`, ln k 29, ONE thread on a quieter node, two interleaved repetitions; recall 1.0):
+
+| cells | CPU s | index s | search s | pairs/query |
+|---|---|---|---|---|
+| 818 (n / 150) | 9.39-9.53 | 1.28-1.33 | 7.44-7.65 | 9,596 |
+| 613 (n / 200, default) | 8.62-8.87 | 0.86-0.89 | 7.17-7.30 | 9,857 |
+| 409 (n / 300) | 7.65-7.70 | 0.52-0.56 | 6.51-6.55 | 10,465 |
+| 306 (n / 400) | 6.97-7.51 | 0.35-0.43 | 5.99-6.56 | 10,988 |
+| 204 (n / 600) | 7.11-7.22 | 0.22-0.24 | 6.31-6.40 | 11,967 |
+| 153 (n / 800) | 7.58-7.76 | 0.18-0.20 | 6.80-6.96 | 13,076 |
+| 102 (n / 1200) | 7.90-8.42 | 0.15-0.19 | 7.16-7.62 | 14,191 |
+
+More pairs but fewer cells to visit per block and a cheaper index: n / 400 to n / 600 is 14-19 % faster than n / 200
+on ln.
+
+Where the exact search's time goes (`$R/variant.py walkcount`, ln k 29, 1 thread, CPU 8.06-8.10 s): 9,857 pairs,
+about 1,478 heap-threshold walks and 158 insertions per query; about 400 candidate cells visited per block of 256
+queries. Ideas not done: a vectorised candidate test, fewer recomputations of r.
+
+## Against brisc
+
+### Earlier version (`$R/bench_all-1.txt`, before the triangle bound, CPUs of the whole allocation, load 12-20)
+
+CPU seconds, three repetitions:
+
+| input | k | threads | brisc | exact | slack 1.5 |
+|---|---|---|---|---|---|
+| ln | 14 | 1 | 10.0-10.8 | 9.6-11.3 | 6.0-6.4 |
+| ln | 29 | 4 | 11.7-12.5 | 11.5-12.0 | 8.0-8.1 |
+| scrub | 14 | 1 | 4.0-4.1 | 6.1-6.2 | 3.9-4.1 |
+| scrub | 29 | 4 | 5.7-6.0 | 7.6-8.0 | 5.6-5.8 |
+| bigh | 14 | 4 | 49.0-50.0 | 71.6-71.9 | 47.6-48.2 |
+| bigh | 29 | 4 | 52.7-53.7 | 76.5-78.1 | 51.5-53.8 |
+
+Recall: brisc 0.99959 / 0.99952 (ln), 0.99661 / 0.99562 (scrub), 0.99942 / 0.99927 (bigh); exact 1.0; slack 1.5
+0.99978-0.99990.
+
+### Current version (`$R/bench_all-2.txt`, CPUs 0, 2, 4, 6 of one socket)
+
+Wall seconds (CPU seconds), three repetitions, methods interleaved; load 2.5-12.9 from other jobs:
+
+| input | k | threads | brisc | exact | slack 1.5 |
+|---|---|---|---|---|---|
+| ln | 14 | 1 | 9.09-9.21 (9.1-9.2) | 6.69-7.07 (6.7-7.1) | 4.84-4.96 (4.8-4.9) |
+| ln | 14 | 4 | 5.28-5.42 (10.6-11.0) | 3.88-4.23 (8.2-8.4) | 3.13-3.24 (6.1-6.3) |
+| ln | 29 | 1 | 10.51-10.80 (10.5-10.8) | 8.72-8.99 (8.7-9.0) | 5.97-6.86 (6.0-6.8) |
+| ln | 29 | 4 | 2.97-3.08 (10.6-10.9) | 2.53-2.69 (9.2-9.7) | 1.91-2.06 (7.1-7.2) |
+| scrub | 14 | 1 | 3.50-3.76 (3.5-3.7) | 5.58-5.69 (5.6-5.7) | 3.74-3.80 (3.7-3.8) |
+| scrub | 14 | 4 | 1.14-1.21 (4.3-4.5) | 1.80-1.85 (6.4-6.5) | 1.21-1.27 (4.4-4.6) |
+| scrub | 29 | 1 | 3.73-3.83 (3.7-3.8) | 6.65-7.02 (6.6-7.0) | 4.74-4.91 (4.7-4.9) |
+| scrub | 29 | 4 | 1.37-1.42 (5.0-5.1) | 2.11-2.22 (7.5-7.8) | 1.49-1.52 (5.3-5.5) |
+| bigh | 14 | 4 | 14.00-14.26 (49.8-51.0) | 16.52-17.43 (52.7-54.9) | 11.43-12.22 (38.0-38.8) |
+| bigh | 29 | 4 | 14.85-15.07 (52.8-53.7) | 18.14-18.37 (58.6-59.1) | 12.49-13.11 (42.0-44.0) |
+
+Recall: brisc 0.99959 / 0.99952 (ln k 14 / 29), 0.99661 / 0.99562 (scrub), 0.99942 / 0.99927 (bigh); exact 1.0
+everywhere; slack 1.5 0.99988 / 0.99979, 0.99974 / 0.99972, 0.99985 / 0.99979.
+
+- ln: exact is faster than brisc in every setting (10-28 % less wall), slack 1.5 31-47 % less.
+- scrub (doublets between the clusters, an exact query needs 40 % of the rows): exact 1.5-1.8x slower; slack 1.5 as
+  fast as brisc to 1.3x slower, with 13-16x fewer missed neighbours.
+- bigh: exact 1.2x slower; slack 1.5 12-20 % faster than brisc with 3.5-4x fewer missed neighbours.
+- These runs use the default cells (n / 200); fewer cells is faster (above).
+
+### Fewer cells on bigh, and Scrublet's own k (`$R/bench3.txt`, CPUs 0, 2, 4, 6, load 5-12)
+
+bigh k 29, 4 threads, exact, two interleaved repetitions (`$R/grid.py`):
+
+| cells | wall s | CPU s | index s | search s | pairs/query |
+|---|---|---|---|---|---|
+| 2,059 (n / 200) | 18.79-20.28 | 59.8-61.0 | 2.90-4.34 | 15.12-15.17 | 22,389 |
+| 1,030 (n / 400) | 14.83-15.85 | 46.3-49.0 | 1.34-1.38 | 12.77-13.70 | 24,147 |
+| 686 (n / 600) | 13.64-15.08 | 43.8-46.8 | 0.96-1.03 | 11.95-13.29 | 25,228 |
+| 515 (n / 800) | 13.99-14.66 | 43.9-45.5 | 0.79-0.94 | 12.48-12.95 | 26,336 |
+
+brisc in the same setting (above): 14.85-15.07 s wall, 52.8-53.7 CPU s. At n / 600 the exact search is as fast as
+brisc on wall clock and uses 11-18 % less CPU. The best cell count was n / 400 to n / 600 on ln, n / 400 to n / 800
+on scrub, n / 600 to n / 800 on bigh: **the default is n / 600 from here on.**
+
+Scrublet's k: `cellgraph.scrublet` asks for round(0.5 sqrt(n_obs)) x 3 - 1 neighbours, 211 at 20,000 observed cells
+(scrub). 4 threads, two repetitions:
+
+| method | wall s | CPU s | recall |
+|---|---|---|---|
+| brisc | 3.00-3.05 | 9.9-10.1 | 0.98664 |
+| exact (n / 200) | 4.04-4.08 | 14.6-14.7 | 1.0 |
+| exact, 150 cells (n / 400) | 3.97-4.02 | 14.5-14.6 | 1.0 |
+| slack 1.5 (n / 200) | 4.24-4.61 | 12.6-13.0 | 0.99946 |
+| slack 1.5, 150 cells | 3.56-4.84 | 12.9-13.5 | 0.99949 |
+
+brisc misses 1.3 % of Scrublet's neighbours; exact is 1.3x slower. slack 1.5 barely helps at this k (why is not
+measured).
