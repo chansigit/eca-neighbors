@@ -46,8 +46,26 @@ static void en_lut_init(void) {
     }
 }
 
-/* dot products of EN_R points (q[r], d floats each) with the 16 candidates of group g (d x 16 floats) */
+/* dot products of EN_R points (q[r], d floats each) with the 16 candidates of group g (d x 16 floats), a[2 r] and
+ * a[2 r + 1] the first and the last 8. With AVX-512 (the x86-64-v4 build) each point's 16 in one register: every
+ * lane the same fused multiply-adds in the same order, so the same values. */
 static inline void en_dots(const float *const *q, const float *g, int d, __m256 *a) {
+#ifdef __AVX512F__
+    __m512 z0 = _mm512_setzero_ps(), z1 = z0, z2 = z0, z3 = z0, z4 = z0, z5 = z0;
+    const float *p0 = q[0], *p1 = q[1], *p2 = q[2], *p3 = q[3], *p4 = q[4], *p5 = q[5];
+    for (int t = 0; t < d; t++) {
+        __m512 c = _mm512_load_ps(g + 16 * t);
+        z0 = _mm512_fmadd_ps(_mm512_set1_ps(p0[t]), c, z0);
+        z1 = _mm512_fmadd_ps(_mm512_set1_ps(p1[t]), c, z1);
+        z2 = _mm512_fmadd_ps(_mm512_set1_ps(p2[t]), c, z2);
+        z3 = _mm512_fmadd_ps(_mm512_set1_ps(p3[t]), c, z3);
+        z4 = _mm512_fmadd_ps(_mm512_set1_ps(p4[t]), c, z4);
+        z5 = _mm512_fmadd_ps(_mm512_set1_ps(p5[t]), c, z5);
+    }
+#define EN_HALVES(z, i) a[i] = _mm512_castps512_ps256(z); a[i + 1] = _mm512_extractf32x8_ps(z, 1)
+    EN_HALVES(z0, 0); EN_HALVES(z1, 2); EN_HALVES(z2, 4); EN_HALVES(z3, 6); EN_HALVES(z4, 8); EN_HALVES(z5, 10);
+#undef EN_HALVES
+#else
     __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0, a4 = a0, a5 = a0, a6 = a0, a7 = a0, a8 = a0,
            a9 = a0, a10 = a0, a11 = a0;
     const float *q0 = q[0], *q1 = q[1], *q2 = q[2], *q3 = q[3], *q4 = q[4], *q5 = q[5];
@@ -62,6 +80,7 @@ static inline void en_dots(const float *const *q, const float *g, int d, __m256 
     }
     a[0] = a0; a[1] = a1; a[2] = a2; a[3] = a3; a[4] = a4; a[5] = a5;
     a[6] = a6; a[7] = a7; a[8] = a8; a[9] = a9; a[10] = a10; a[11] = a11;
+#endif
 }
 
 /* float32 squared distances of EN_R points to the 16 candidates of group g: (nq + nc) - 2 dot, one rounding */

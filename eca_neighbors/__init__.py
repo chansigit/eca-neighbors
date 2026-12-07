@@ -1,7 +1,7 @@
 """k-nearest neighbours and the shared-nearest-neighbour graph of a cells x dimensions embedding, on the CPU.
 
 knn(X, k) finds each row's k nearest other rows (Euclidean), exactly: nearest by the squared distance summed in
-double over the float32 values, ties to the lower row. The search (C, AVX2, OpenMP; _knn.h, from eca-doublet's) groups
+double over the float32 values, ties to the lower row. The search (C, AVX2 or AVX-512, OpenMP; _knn.h, from eca-doublet's) groups
 the rows into k-means cells and computes float32 distances only where the bounds from the cell centres and the
 triangle inequality cannot rule a row out, keeps every candidate the float32 error bound cannot rule out, and ranks
 those in double. Every block of rows is searched by one thread in a fixed order: the result does not depend on the
@@ -18,6 +18,33 @@ __all__ = ["knn", "knn_counts", "snn"]
 # target rows per k-means cell (the result does not depend on it, only the time): 512 is at most 5 % above the
 # best cell size on every input measured (docs/experiments.md, 0.0.2)
 CELL = 512
+
+
+_LIB = None
+
+
+def _lib():
+    """The C module for this CPU: _core_v4 (AVX-512) when the CPU and the kernel support AVX-512 F/BW/CD/DQ/VL,
+    else _core (AVX2 + FMA); ECA_NEIGHBORS_ARCH=v3 or v4 forces one. Both give the same results."""
+    global _LIB
+    if _LIB is None:
+        arch = os.environ.get("ECA_NEIGHBORS_ARCH", "")
+        if arch not in ("", "v3", "v4"):
+            raise ValueError("ECA_NEIGHBORS_ARCH must be v3 or v4")
+        if not arch:
+            try:
+                with open("/proc/cpuinfo") as f:
+                    flags = next((ln.split(":", 1)[1].split() for ln in f if ln.startswith("flags")), [])
+            except OSError:
+                flags = []
+            v4 = {"avx512f", "avx512bw", "avx512cd", "avx512dq", "avx512vl"}
+            arch = "v4" if v4 <= set(flags) else "v3"
+        if arch == "v4":
+            from . import _core_v4 as m
+        else:
+            from . import _core as m
+        _LIB = m
+    return _LIB
 
 
 def _threads(num_threads):
@@ -38,10 +65,8 @@ def knn(X, k, num_threads=None, cell=CELL, approx=False, recall=0.95, compact=Fa
     true k nearest is found (the calibration is exact for the sample). Distances are exact and nearest first, ties
     by index; the result is still the same for any num_threads (not for any cell). The exact search when no budget
     reaches `recall` or the input is small."""
-    from . import _core
-
     X = _checked(X, k)
-    idx, dist, _ = _core.knn(X, int(k), _threads(num_threads), int(cell), bool(compact), bool(approx), _recall(recall))
+    idx, dist, _ = _lib().knn(X, int(k), _threads(num_threads), int(cell), bool(compact), bool(approx), _recall(recall))
     return idx, dist
 
 
@@ -50,13 +75,11 @@ def knn_counts(X, k, marked, num_threads=None, cell=CELL, approx=False, recall=0
     per row (Scrublet: the simulated doublets). Returns int32 counts, the same for any num_threads and cell. Faster
     than counting knn()'s indices: neighbours the bounds already place among the k nearest need no double distance.
     approx, recall: as for knn(), the same neighbours as knn(approx=True) counted."""
-    from . import _core
-
     X = _checked(X, k)
     marked = np.ascontiguousarray(marked, dtype=bool)
     if marked.shape != (X.shape[0],):
         raise ValueError("marked must hold one value per row of X")
-    counts, _ = _core.knn_counts(
+    counts, _ = _lib().knn_counts(
         X, int(k), marked.view(np.uint8), _threads(num_threads), int(cell), bool(approx), _recall(recall)
     )
     return counts

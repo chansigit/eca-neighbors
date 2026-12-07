@@ -1,6 +1,8 @@
 """eca_neighbors against an exact reference: the same neighbours and distances, bit for bit, for any number of
 threads and any cell size; duplicates and ties; Seurat's SNN."""
 
+import os
+
 import numpy as np
 import pytest
 import scipy.sparse as sp
@@ -168,6 +170,31 @@ def test_approximate_search():
     assert np.array_equal(knn(small, 5, approx=True)[0], knn(small, 5)[0])
     with pytest.raises(ValueError):
         knn(X, k, approx=True, recall=0)
+
+
+def _has_v4():
+    try:
+        with open("/proc/cpuinfo") as f:
+            flags = set(next(ln for ln in f if ln.startswith("flags")).split(":", 1)[1].split())
+    except (OSError, StopIteration):
+        return False
+    return {"avx512f", "avx512bw", "avx512cd", "avx512dq", "avx512vl"} <= flags
+
+
+@pytest.mark.skipif(not _has_v4(), reason="no AVX-512 on this CPU")
+def test_avx512_build_same_as_avx2():
+    """the x86-64-v4 build (16 lanes per instruction) gives the AVX2 build's results, exact and approximate, and the
+    package picks it on this CPU unless ECA_NEIGHBORS_ARCH says otherwise"""
+    from eca_neighbors import _core, _core_v4, _lib
+
+    X = blobs(20000, 37, seed=9, dup=200)  # 37 dimensions: a remainder past every vector width
+    marked = (np.arange(len(X)) % 5 == 0).view(np.uint8)
+    for approx in (False, True):
+        a, b = _core.knn(X, 9, 3, 128, False, approx, 0.9), _core_v4.knn(X, 9, 2, 128, False, approx, 0.9)
+        assert np.array_equal(a[0], b[0]) and np.array_equal(a[1], b[1]) and np.array_equal(a[2][9:11], b[2][9:11])
+        ca = _core.knn_counts(X, 9, marked, 4, 128, approx, 0.9)[0]
+        assert np.array_equal(ca, _core_v4.knn_counts(X, 9, marked, 1, 128, approx, 0.9)[0])
+    assert _lib() is (_core if os.environ.get("ECA_NEIGHBORS_ARCH") == "v3" else _core_v4)
 
 
 def test_snn_is_seurats_jaccard():

@@ -4,24 +4,29 @@ import numpy as np
 from Cython.Build import cythonize
 from setuptools import Extension, setup
 
-# AVX2 + FMA (x86-64-v3) is the floor: the distance kernel is written with its intrinsics. No -ffast-math and no FMA
-# contraction in C: the error bounds and the double distances assume IEEE rounding as written.
+# Two builds of the same C: _core for x86-64-v3 (AVX2 + FMA, the floor: the kernel is written with its intrinsics)
+# and _core_v4 for x86-64-v4 (AVX-512: 16 lanes per instruction in the distance kernel); __init__.py picks one at
+# run time, the same results from both. No -ffast-math and no FMA contraction in C: the error bounds and the double
+# distances assume IEEE rounding as written.
+base = ["-O3", "-fopenmp", "-ffp-contract=off", "-fno-math-errno"]
 march = os.environ.get("ECA_NEIGHBORS_MARCH", "-march=x86-64-v3")
-args = ["-O3", "-fopenmp", "-ffp-contract=off", "-fno-math-errno"] + (
-    [march] if march else []
-)
-ext = Extension(
-    "eca_neighbors._core",
-    ["eca_neighbors/_core.pyx"],
-    include_dirs=[np.get_include(), "eca_neighbors"],
-    depends=["eca_neighbors/_knn.h"],
-    define_macros=[("NPY_NO_DEPRECATED_API", "NPY_1_17_API_VERSION")],
-    extra_compile_args=args,
-    extra_link_args=["-fopenmp"],
-)
+
+
+def ext(name, flags):
+    return Extension(
+        f"eca_neighbors.{name}",
+        [f"eca_neighbors/{name}.pyx"],
+        include_dirs=[np.get_include(), "eca_neighbors"],
+        depends=["eca_neighbors/_knn.h", "eca_neighbors/_core.pyx"],
+        define_macros=[("NPY_NO_DEPRECATED_API", "NPY_1_17_API_VERSION")],
+        extra_compile_args=base + flags,
+        extra_link_args=["-fopenmp"],
+    )
+
+
 setup(
     ext_modules=cythonize(
-        [ext],
+        [ext("_core", [march] if march else []), ext("_core_v4", ["-march=x86-64-v4"])],
         compiler_directives={
             "language_level": "3",
             "boundscheck": False,
