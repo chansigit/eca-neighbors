@@ -26,5 +26,8 @@ counts = knn_counts(X, 212, marked) # int32: how many of each row's 212 nearest 
 Install a wheel from the [releases](https://github.com/chansigit/eca-neighbors/releases), or build one:
 `OUT=<dir> bash build-wheel.sh 3.12` (apptainer, python:3.12-trixie). From source: `pip install .` (a C compiler
 with OpenMP, Cython >= 3, numpy).
+The wheels need glibc 2.17 or newer, so they install on CentOS 7 too (0.0.2 checked there 2026-12-06, the same
+neighbours as scipy's cKDTree); numpy 2.3 and later have no wheels for glibc 2.17, so there install with
+`pip install --prefer-binary eca-neighbors`.
 
 Tests: `python -m pytest tests` (numpy, scipy).
