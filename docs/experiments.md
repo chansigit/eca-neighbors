@@ -221,6 +221,14 @@ the v3 build (through `bench_ann.py`, one run, `exp/Mdbl.out`): 86.90 s, so int8
 Tests (`snap/Mdbl`, dev EPYC 8224P): 20 passed on v4 and on v3; the new test sets one neighbour cell at recall 0.99 and
 checks that M is doubled and gives the same result as that M set directly.
 
+All of Tahoe on it (`runs/tall3.sh`, `snap/37589e4`, v4, whole EPYC 8224P node, 24 threads, 95,624,334 x 50, k 15,
+compact, recall 0.95; job 5 min 28 s with loading the 19 GB input): the search 313.9 s wall (7,456 s CPU), recall
+0.9494 on the 10,000 rows of `truth_tall.npz`, peak 39.7 GB resident (input 19.1, output 11.5). 186,555 cells; M
+doubled to 512 (256 did not reach 0.95), R 72,128 rows. Setup 16.9 s, calibration 4.3 s; thread-s: bounds 1,272,
+search 5,349, final ranking 368. The budget grows about as n^0.6 (R 4,557 at 1M, 18,224 at 10M, 72,128 at 95.6M), so
+the time per row does too: 10.9 thread-us a row at 1M (v4, 4 threads, wall x threads), 23.0 at 10M, 78.0 at 95.6M
+(CPU time). The bounds over 513 cells are 18 % of the bounds, search and final thread time here (5 % at 1M, M 64).
+
 ## 0.0.2: eca-doublet's search, in C (2026-12-06)
 
 Owner 2026-12-06: "要把它的做法搬到 eca-neighbors". Scripts and outputs in
