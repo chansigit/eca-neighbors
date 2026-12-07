@@ -23,11 +23,12 @@ counts = knn_counts(X, 212, marked) # int32: how many of each row's 212 nearest 
   without the indices: candidates certainly among the k nearest are counted without their double distance.
 - **Needs** an x86-64 CPU with AVX2 and FMA (x86-64-v3).
 
-Install a wheel from the [releases](https://github.com/chansigit/eca-neighbors/releases), or build one:
-`OUT=<dir> bash build-wheel.sh 3.12` (apptainer, python:3.12-trixie). From source: `pip install .` (a C compiler
-with OpenMP, Cython >= 3, numpy).
-The wheels need glibc 2.17 or newer, so they install on CentOS 7 too (0.0.2 checked there 2026-12-06, the same
-neighbours as scipy's cKDTree); numpy 2.3 and later have no wheels for glibc 2.17, so there install with
-`pip install --prefer-binary eca-neighbors`.
+Install: `pip install eca-neighbors`. PyPI has wheels for Linux on x86-64, CPython 3.10 to 3.13, glibc 2.17 or newer
+(CentOS 7 included: 0.0.2 checked there 2026-12-06, the same neighbours as scipy's cKDTree; numpy 2.3 and later have
+no wheels for glibc 2.17, so there `pip install --prefer-binary eca-neighbors` lets pip pick a numpy and scipy that
+have wheels); the GitHub [releases](https://github.com/chansigit/eca-neighbors/releases) carry the same. They come from
+`OUT=<dir> bash tools/build-wheels.sh <commit>` (apptainer, the manylinux_2_28 image); `OUT=<dir> bash build-wheel.sh
+3.12` builds one wheel of HEAD in python:3.12-trixie. From source: `pip install .` (a C compiler with OpenMP,
+Cython >= 3, numpy).
 
 Tests: `python -m pytest tests` (numpy, scipy).
