@@ -2,5 +2,5 @@ build/
 dist/
 *.egg-info/
 __pycache__/
-eca_neighbors/_core.c
+eca_neighbors/_core*.c
 *.so
