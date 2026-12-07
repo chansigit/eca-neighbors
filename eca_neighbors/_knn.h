@@ -39,6 +39,10 @@
 #include <sched.h>
 #endif
 
+#if defined(__AVX512F__) && defined(__AVX512VNNI__)
+#define EN_INT8 1 /* the x86-64-v4 build: the search on int8 residuals (en_pack8, en_quant8) */
+#endif
+
 #define EN_W 16 /* candidates per group: two AVX2 vectors */
 #define EN_R 6  /* points per pass */
 
@@ -486,13 +490,119 @@ typedef struct {
     float *P, *PN, *QN;        /* packed rows; QN[p]: the norm of the row at sorted position p */
     int32_t *PI, *qid;         /* qid[p]: the row at sorted position p */
     double *rho;
+    /* EN_INT8 (instead of P, PN): each row's residual from its cell's centre in int8 (en_pack8), ns steps of 4
+     * dimensions, a group of 16 rows ns x 64 bytes; per packed row |x - c|^2 (R2) and the sum of its |int8| (SA);
+     * per cell and dimension the scale (S, C x d) */
+    uint8_t *P8;
+    float *R2, *SA, *RQN, *EN, *S; /* RQN: |rq| per packed row, EN: |r - s rq| (rounded up) */
+    int ns;
 } en_index;
 
 static void en_index_free(en_index *ix) {
     free(ix->co); free(ix->cnum); free(ix->cg0); free(ix->rc); free(ix->cen); free(ix->CP); free(ix->CPN);
     free(ix->P); free(ix->PN); free(ix->QN); free(ix->PI); free(ix->qid); free(ix->rho);
+    free(ix->P8); free(ix->R2); free(ix->SA); free(ix->RQN); free(ix->EN); free(ix->S);
     memset(ix, 0, sizeof(*ix));
 }
+
+#ifdef EN_INT8
+/* The int8 form of the search (the x86-64-v4 build). A row x of cell b: r = x - c_b; per cell and dimension the
+ * scale s_t = max |r_t| over the cell / 127, r_t ~ s_t rq_t with rq_t = round(r_t / s_t) in [-127, 127], stored as
+ * rq_t + 128 (unsigned, for vpdpbusd). A query q against cell b (en_quant8): u = q - c_b, w_t = u_t s_t, its scale
+ * sw = max |w_t| / 127, wq_t = round(w_t / sw). Then u.r = sw sum(wq rq) + e with |e| <= (sw / 2) sum|rq_t| +
+ * sum |u_t| s_t / 2 (both roundings), so |q - x|^2 = |u|^2 + |r|^2 - 2 u.r lies within 2 |e| of its estimate:
+ * margin sw SA_x + B_q with SA_x = sum |rq_t|, B_q = sum |u_t| s_t, each widened for the float32 arithmetic (below).
+ * Each of the two errors is also within its Cauchy-Schwarz bound, sw |eta| |rq| and |u| |e| (eta_t = w_t / sw - wq_t,
+ * e = r - s rq): the margin takes the smaller of each pair (band of t1m's rows ranked exactly: 34 -> 27 median).
+ * The bounds only filter: the result is the exact ranking of the candidates, as in the float32 form. */
+static void en_pack8(const float *X, const int32_t *ids, int rows, int d, int ns, const float *c, float *S, uint8_t *P8,
+                     float *R2, float *SA, float *RQN, float *EN, int32_t *PI) {
+    for (int t = 0; t < d; t++) {
+        float mx = 0;
+        for (int i = 0; i < rows; i++) {
+            float r = fabsf(X[(size_t)ids[i] * d + t] - c[t]);
+            if (r > mx) mx = r;
+        }
+        S[t] = mx > 0 ? mx / 127.0f : 1.0f;
+    }
+    const int ng = (rows + EN_W - 1) / EN_W;
+    memset(P8, 128, (size_t)ng * ns * 64); /* 0 in the padding dimensions and rows */
+    for (int i = 0; i < ng * EN_W; i++) {
+        const int g = i / EN_W, l = i % EN_W;
+        if (i < rows) {
+            const float *x = X + (size_t)ids[i] * d;
+            double r2 = 0, e2 = 0;
+            int sa = 0, q2 = 0;
+            for (int t = 0; t < d; t++) {
+                const float r = x[t] - c[t];
+                const double rr = (double)x[t] - (double)c[t];
+                int v = (int)rintf(r / S[t]);
+                v = v > 127 ? 127 : v < -127 ? -127 : v;
+                P8[(size_t)g * ns * 64 + (size_t)(t / 4) * 64 + l * 4 + t % 4] = (uint8_t)(v + 128);
+                const double e = rr - (double)S[t] * v;
+                r2 += rr * rr;
+                e2 += e * e;
+                sa += v < 0 ? -v : v;
+                q2 += v * v;
+            }
+            R2[i] = (float)r2;
+            SA[i] = (float)sa;
+            RQN[i] = en_up(sqrt((double)q2) * (1 + 0x1p-40));
+            EN[i] = en_up(sqrt(e2) * (1 + 0x1p-40));
+            PI[i] = ids[i];
+        } else {
+            R2[i] = INFINITY;
+            SA[i] = RQN[i] = EN[i] = 0;
+            PI[i] = -1;
+        }
+    }
+}
+
+/* q against the cell of centre c and scales S: wq (4 ns bytes, + 16 of room; zero past d) and prm: 2 sw, the margin's
+ * factor of SA (sw, widened by 2^-11 for the rounding of w / sw as w * (127 / max)), B (widened by 2^-12 for the float
+ * residuals and their rounding), |u|^2, 128 sum(wq) (the unsigned offset of the rows' bytes), 2 sw |eta| (widened, and
+ * 2^-14 sqrt(d) for the rounding of w * (127 / max) against w / sw), 2 |u| (widened). wt: d + 16 floats. */
+static inline void en_quant8(const float *x, const float *c, const float *S, int d, int ns, int8_t *wq, float *prm,
+                             float *wt) {
+    __m512 vmx = _mm512_setzero_ps(), vu2 = vmx, vb = vmx;
+    for (int t = 0; t < d; t += 16) {
+        const __mmask16 m = d - t >= 16 ? 0xFFFF : (__mmask16)((1u << (d - t)) - 1);
+        __m512 u = _mm512_sub_ps(_mm512_maskz_loadu_ps(m, x + t), _mm512_maskz_loadu_ps(m, c + t));
+        __m512 sv = _mm512_maskz_loadu_ps(m, S + t), w = _mm512_mul_ps(u, sv);
+        vmx = _mm512_max_ps(vmx, _mm512_abs_ps(w));
+        vu2 = _mm512_fmadd_ps(u, u, vu2);
+        vb = _mm512_fmadd_ps(_mm512_abs_ps(u), sv, vb);
+        _mm512_storeu_ps(wt + t, w);
+    }
+    const float mx = _mm512_reduce_max_ps(vmx), sw = mx > 0 ? mx / 127.0f : 1.0f;
+    const __m512 inv = _mm512_set1_ps(mx > 0 ? 127.0f / mx : 0.0f);
+    __m512i vs = _mm512_setzero_si512();
+    __m512 ve = _mm512_setzero_ps();
+    for (int t = 0; t < 4 * ns; t += 16) {
+        const __mmask16 m = d - t >= 16 ? 0xFFFF : d > t ? (__mmask16)((1u << (d - t)) - 1) : 0;
+        __m512i v = _mm512_cvtps_epi32(_mm512_mul_ps(_mm512_maskz_loadu_ps(m, wt + t), inv)); /* nearest, ties even */
+        v = _mm512_max_epi32(_mm512_min_epi32(v, _mm512_set1_epi32(127)), _mm512_set1_epi32(-127));
+        const __m512 eta = _mm512_sub_ps(_mm512_mul_ps(_mm512_maskz_loadu_ps(m, wt + t), inv), _mm512_cvtepi32_ps(v));
+        ve = _mm512_fmadd_ps(eta, eta, ve);
+        vs = _mm512_add_epi32(vs, v);
+        _mm_storeu_si128((__m128i *)(wq + t), _mm512_cvtepi32_epi8(v));
+    }
+    prm[0] = 2 * sw;
+    prm[1] = sw * (1 + 0x1p-11f);
+    prm[2] = _mm512_reduce_add_ps(vb) * (1 + 0x1p-12f);
+    prm[3] = _mm512_reduce_add_ps(vu2);
+    prm[4] = 128.0f * (float)_mm512_reduce_add_epi32(vs);
+    prm[5] = 2 * sw * (sqrtf(_mm512_reduce_add_ps(ve)) * (1 + 0x1p-12f) + sqrtf((float)d) * 0x1p-14f);
+    prm[6] = 2 * sqrtf(prm[3]) * (1 + 0x1p-12f);
+}
+
+static inline int en_put16(__m512 uv, __m512 lv, __m512i iv, __mmask16 m, float *bu, float *bl, int32_t *bi, int cnt) {
+    _mm512_storeu_ps(bu + cnt, _mm512_maskz_compress_ps(m, uv));
+    _mm512_storeu_ps(bl + cnt, _mm512_maskz_compress_ps(m, lv));
+    _mm512_storeu_si512((void *)(bi + cnt), _mm512_maskz_compress_epi32(m, iv));
+    return cnt + __builtin_popcount(m);
+}
+#endif
 
 /* k-means cells of about `cell` rows. One level: n / cell centres (en_kmeans over all rows). Two levels: sqrt(n /
  * cell) top centres over all rows, then each top cluster's rows into (its rows / cell) cells of their own: n x
@@ -584,12 +694,24 @@ static int en_index_build(const float *X, int n, int d, int cell, int two_level,
     ix->cg0[0] = 0;
     for (int c = 0; c < C; c++) ix->cg0[c + 1] = ix->cg0[c] + (cnum[c] + EN_W - 1) / EN_W;
     size_t ng = ix->cg0[C];
+#ifdef EN_INT8
+    ix->ns = (d + 3) / 4;
+    ix->P8 = en_alloc((size_t)ng * ix->ns * 64);
+    ix->R2 = en_alloc(sizeof(float) * ng * EN_W);
+    ix->SA = en_alloc(sizeof(float) * ng * EN_W);
+    ix->RQN = en_alloc(sizeof(float) * ng * EN_W);
+    ix->EN = en_alloc(sizeof(float) * ng * EN_W);
+    ix->S = malloc(sizeof(float) * (size_t)C * d);
+    if (!ix->P8 || !ix->R2 || !ix->SA || !ix->RQN || !ix->EN || !ix->S) goto done;
+#else
     ix->P = en_alloc(sizeof(float) * ng * d * EN_W);
     ix->PN = en_alloc(sizeof(float) * ng * EN_W);
+    if (!ix->P || !ix->PN) goto done;
+#endif
     ix->PI = en_alloc(sizeof(int32_t) * ng * EN_W);
     ix->QN = en_alloc(sizeof(float) * n);
     ix->rho = malloc(sizeof(double) * n);
-    if (!ix->P || !ix->PN || !ix->PI || !ix->QN || !ix->rho) goto done;
+    if (!ix->PI || !ix->QN || !ix->rho) goto done;
 #pragma omp parallel for schedule(static) num_threads(threads)
     for (int p = 0; p < n; p++) {
         ix->qid[p] = rid[p].id;
@@ -598,8 +720,15 @@ static int en_index_build(const float *X, int n, int d, int cell, int two_level,
     }
 #pragma omp parallel for schedule(dynamic, 16) num_threads(threads)
     for (int c = 0; c < C; c++)
+#ifdef EN_INT8
+        en_pack8(X, ix->qid + co[c], cnum[c], d, ix->ns, cen + (size_t)c * d, ix->S + (size_t)c * d,
+                 ix->P8 + (size_t)ix->cg0[c] * ix->ns * 64, ix->R2 + (size_t)ix->cg0[c] * EN_W,
+                 ix->SA + (size_t)ix->cg0[c] * EN_W, ix->RQN + (size_t)ix->cg0[c] * EN_W, ix->EN + (size_t)ix->cg0[c] * EN_W,
+                 ix->PI + (size_t)ix->cg0[c] * EN_W);
+#else
         en_pack_rows(X, ix->qid + co[c], cnum[c], d, ix->P + (size_t)ix->cg0[c] * d * EN_W,
                      ix->PN + (size_t)ix->cg0[c] * EN_W, ix->PI + (size_t)ix->cg0[c] * EN_W);
+#endif
     ix->C = C;
     ix->ngc = ngc;
     ix->cnum = cnum;
@@ -707,7 +836,13 @@ static int en_search(const en_index *ix, const float *X, int k, int threads, int
                      double *dist, int32_t *idx32, float *dist32, const uint8_t *marked, int32_t *counts,
                      int64_t *st) {
     const int d = ix->d, C = ix->C, *co = ix->co, *cnum = ix->cnum, *cg0 = ix->cg0;
-    const float *P = ix->P, *PN = ix->PN, *QN = ix->QN;
+    const float *QN = ix->QN;
+#ifdef EN_INT8
+    const int ns = ix->ns, wqs = 4 * ns + 16; /* bytes per row's quantized query */
+    static const int8_t wq0[4 * 256 + 16];  /* padding rows of a tile */
+#else
+    const float *P = ix->P, *PN = ix->PN;
+#endif
     const int32_t *PI = ix->PI, *qid = ix->qid;
     const double *rho = ix->rho;
     const double mc = (4.0 * d + 8.0) * ldexp(1.0, -24); /* float32 error of a distance <= mc (|x|^2 + |y|^2) */
@@ -741,6 +876,11 @@ static int en_search(const en_index *ix, const float *X, int k, int threads, int
         float *CPNb = nbr ? en_alloc(sizeof(float) * ngb * EN_W) : NULL;
         uint8_t *need = nbr ? malloc((size_t)maxnr * nc) : NULL;
         int64_t *key = nbr ? malloc(sizeof(int64_t) * nc) : NULL;
+#ifdef EN_INT8
+        int8_t *WQ = en_alloc((size_t)maxnr * wqs);
+        float *PRM = malloc(sizeof(float) * 7 * maxnr), *wt = malloc(sizeof(float) * (d + 16));
+        if (!WQ || !PRM || !wt) fail++;
+#endif
         if (!bu || !bl || !scr || !tau || !bi || !cnt || !L || !ord || !band || !bid || !bdd || !nrow || !nkey || !srow ||
             !hist || (nbr && (!cl || !cb || !CPb || !CPNb || !need || !key)))
             fail++;
@@ -828,6 +968,74 @@ static int en_search(const en_index *ix, const float *X, int k, int threads, int
                 for (int u = 0; u < nn; u++) hist[nkey[u]]++;
                 for (int g = top, pos = 0; g >= 1; g--) { int c = hist[g]; hist[g] = pos; pos += c; }
                 for (int u = 0; u < nn; u++) srow[hist[nkey[u]]++] = u;
+#ifdef EN_INT8
+                for (int u = 0; u < nn; u++) {
+                    const int i = nrow[u];
+                    en_quant8(X + (size_t)qid[EN_POS(a + i)] * d, ix->cen + (size_t)b * d, ix->S + (size_t)b * d, d, ns,
+                              WQ + (size_t)i * wqs, PRM + 7 * i, wt);
+                }
+                for (int t0 = 0; t0 < nn; t0 += EN_R) {
+                    const int8_t *wq[EN_R];
+                    float th[EN_R];
+                    const float *pr[EN_R];
+                    int rows[EN_R];
+                    static const float prm0[7];
+                    for (int r = 0; r < EN_R; r++) {
+                        int ok = t0 + r < nn;
+                        rows[r] = ok ? nrow[srow[t0 + r]] : -1;
+                        wq[r] = ok ? WQ + (size_t)rows[r] * wqs : wq0;
+                        pr[r] = ok ? PRM + 7 * rows[r] : prm0;
+                        th[r] = ok ? tau[rows[r]] : -FLT_MAX;
+                    }
+                    const int g1 = cg0[b] + nkey[srow[t0]];
+                    s_pairs += (int64_t)(g1 - cg0[b]) * EN_R * EN_W;
+                    const __m512 epsv = _mm512_set1_ps(0x1p-16f);
+                    for (int g = cg0[b]; g < g1; g++) {
+                        const uint8_t *p8 = ix->P8 + (size_t)g * ns * 64;
+                        __m512i z0 = _mm512_setzero_si512(), z1 = z0, z2 = z0, z3 = z0, z4 = z0, z5 = z0;
+                        for (int t = 0; t < ns; t++) {
+                            const __m512i cv = _mm512_load_si512((const void *)(p8 + 64 * t));
+                            int32_t w4[EN_R];
+                            for (int r = 0; r < EN_R; r++) memcpy(w4 + r, wq[r] + 4 * t, 4);
+                            z0 = _mm512_dpbusd_epi32(z0, cv, _mm512_set1_epi32(w4[0]));
+                            z1 = _mm512_dpbusd_epi32(z1, cv, _mm512_set1_epi32(w4[1]));
+                            z2 = _mm512_dpbusd_epi32(z2, cv, _mm512_set1_epi32(w4[2]));
+                            z3 = _mm512_dpbusd_epi32(z3, cv, _mm512_set1_epi32(w4[3]));
+                            z4 = _mm512_dpbusd_epi32(z4, cv, _mm512_set1_epi32(w4[4]));
+                            z5 = _mm512_dpbusd_epi32(z5, cv, _mm512_set1_epi32(w4[5]));
+                        }
+                        const __m512i zz[EN_R] = {z0, z1, z2, z3, z4, z5};
+                        const __m512 r2v = _mm512_load_ps(ix->R2 + (size_t)g * EN_W), sav = _mm512_load_ps(ix->SA + (size_t)g * EN_W),
+                                     rqv = _mm512_load_ps(ix->RQN + (size_t)g * EN_W), env = _mm512_load_ps(ix->EN + (size_t)g * EN_W);
+                        for (int r = 0; r < EN_R; r++) {
+                            const float *q5 = pr[r];
+                            const __m512 If = _mm512_cvtepi32_ps(_mm512_sub_epi32(zz[r], _mm512_set1_epi32((int)q5[4])));
+                            const __m512 sv = _mm512_add_ps(_mm512_set1_ps(q5[3]), r2v);
+                            const __m512 est = _mm512_fnmadd_ps(_mm512_set1_ps(q5[0]), If, sv);
+                            const __m512 fv = _mm512_fmadd_ps(epsv, sv, _mm512_set1_ps(q5[2])), tv = _mm512_set1_ps(th[r]);
+                            if (!_mm512_cmp_ps_mask(_mm512_sub_ps(est, _mm512_fmadd_ps(_mm512_set1_ps(q5[1]), sav, fv)), tv, _CMP_LE_OQ))
+                                continue; /* the plain margin rules out most groups; the smaller one below is never wider */
+                            const __m512 e1 = _mm512_min_ps(_mm512_mul_ps(_mm512_set1_ps(q5[1]), sav), _mm512_mul_ps(_mm512_set1_ps(q5[5]), rqv));
+                            const __m512 e2 = _mm512_min_ps(_mm512_set1_ps(q5[2]), _mm512_mul_ps(_mm512_set1_ps(q5[6]), env));
+                            const __m512 mg = _mm512_add_ps(e1, _mm512_fmadd_ps(epsv, sv, e2));
+                            const __m512 lv = _mm512_sub_ps(est, mg);
+                            const __mmask16 m = _mm512_cmp_ps_mask(lv, tv, _CMP_LE_OQ);
+                            if (!m) continue;
+                            const int i = rows[r];
+                            float *bui = bu + (size_t)i * cap, *bli = bl + (size_t)i * cap;
+                            int32_t *bii = bi + (size_t)i * cap;
+                            cnt[i] = en_put16(_mm512_add_ps(est, mg), lv, _mm512_load_si512((const void *)(PI + (size_t)g * EN_W)),
+                                              m, bui, bli, bii, cnt[i]);
+                            s_kept += __builtin_popcount(m);
+                            if (cnt[i] > B) {
+                                th[r] = tau[i] = en_tighten(bui, bli, bii, cnt + i, k, scr, B, X,
+                                                            X + (size_t)qid[EN_POS(a + i)] * d, d, band);
+                                s_sel++;
+                            }
+                        }
+                    }
+                }
+#else
                 for (int t0 = 0; t0 < nn; t0 += EN_R) {
                     const float *q[EN_R];
                     float nq[EN_R], th[EN_R];
@@ -874,6 +1082,7 @@ static int en_search(const en_index *ix, const float *X, int k, int threads, int
                         }
                     }
                 }
+#endif
                 for (int i = 0; i < nr; i++) /* a first tau as soon as there are k + 1 candidates */
                     if (tau[i] == FLT_MAX && cnt[i] > k) {
                         tau[i] = en_tighten(bu + (size_t)i * cap, bl + (size_t)i * cap, bi + (size_t)i * cap, cnt + i, k,
@@ -934,6 +1143,9 @@ static int en_search(const en_index *ix, const float *X, int k, int threads, int
         }
         free(bu); free(bl); free(scr); free(tau); free(bi); free(cnt); free(L); free(ord); free(band); free(nrow);
         free(nkey); free(srow); free(hist); free(cl); free(bid); free(bdd); free(cb); free(CPb); free(CPNb); free(need); free(key);
+#ifdef EN_INT8
+        free(WQ); free(PRM); free(wt);
+#endif
     }
     st[0] += s_pairs; st[1] += s_kept; st[2] += s_sel; st[4] += s_need;
     st[6] += (int64_t)(t_b * 1e9); st[7] += (int64_t)(t_m * 1e9); st[8] += (int64_t)(t_f * 1e9);

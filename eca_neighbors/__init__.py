@@ -1,7 +1,7 @@
 """k-nearest neighbours and the shared-nearest-neighbour graph of a cells x dimensions embedding, on the CPU.
 
 knn(X, k) finds each row's k nearest other rows (Euclidean), exactly: nearest by the squared distance summed in
-double over the float32 values, ties to the lower row. The search (C, AVX2 or AVX-512, OpenMP; _knn.h, from eca-doublet's) groups
+double over the float32 values, ties to the lower row. The search (C, AVX2 or AVX-512 VNNI, OpenMP; _knn.h, from eca-doublet's) groups
 the rows into k-means cells and computes float32 distances only where the bounds from the cell centres and the
 triangle inequality cannot rule a row out, keeps every candidate the float32 error bound cannot rule out, and ranks
 those in double. Every block of rows is searched by one thread in a fixed order: the result does not depend on the
@@ -24,8 +24,9 @@ _LIB = None
 
 
 def _lib():
-    """The C module for this CPU: _core_v4 (AVX-512) when the CPU and the kernel support AVX-512 F/BW/CD/DQ/VL,
-    else _core (AVX2 + FMA); ECA_NEIGHBORS_ARCH=v3 or v4 forces one. Both give the same results."""
+    """The C module for this CPU: _core_v4 (AVX-512, the distances on int8 residuals by VNNI) when the CPU and the
+    kernel support AVX-512 F/BW/CD/DQ/VL and VNNI, else _core (AVX2 + FMA, float32); ECA_NEIGHBORS_ARCH=v3 or v4
+    forces one. Both give the same results: the bounds only filter, the ranking is exact in double."""
     global _LIB
     if _LIB is None:
         arch = os.environ.get("ECA_NEIGHBORS_ARCH", "")
@@ -37,7 +38,7 @@ def _lib():
                     flags = next((ln.split(":", 1)[1].split() for ln in f if ln.startswith("flags")), [])
             except OSError:
                 flags = []
-            v4 = {"avx512f", "avx512bw", "avx512cd", "avx512dq", "avx512vl"}
+            v4 = {"avx512f", "avx512bw", "avx512cd", "avx512dq", "avx512vl", "avx512_vnni"}
             arch = "v4" if v4 <= set(flags) else "v3"
         if arch == "v4":
             from . import _core_v4 as m

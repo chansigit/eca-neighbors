@@ -5,7 +5,7 @@ from Cython.Build import cythonize
 from setuptools import Extension, setup
 
 # Two builds of the same C: _core for x86-64-v3 (AVX2 + FMA, the floor: the kernel is written with its intrinsics)
-# and _core_v4 for x86-64-v4 (AVX-512: 16 lanes per instruction in the distance kernel); __init__.py picks one at
+# and _core_v4 for x86-64-v4 + VNNI (the distance bounds from int8 residuals by vpdpbusd); __init__.py picks one at
 # run time, the same results from both. No -ffast-math and no FMA contraction in C: the error bounds and the double
 # distances assume IEEE rounding as written.
 base = ["-O3", "-fopenmp", "-ffp-contract=off", "-fno-math-errno"]
@@ -26,7 +26,7 @@ def ext(name, flags):
 
 setup(
     ext_modules=cythonize(
-        [ext("_core", [march] if march else []), ext("_core_v4", ["-march=x86-64-v4"])],
+        [ext("_core", [march] if march else []), ext("_core_v4", ["-march=x86-64-v4", "-mavx512vnni"])],
         compiler_directives={
             "language_level": "3",
             "boundscheck": False,

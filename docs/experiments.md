@@ -83,6 +83,16 @@ fewer pairs, but the bounds and the calibration cost twice as much); cell 1024: 
 5.46 s at 0.949, ncells 128: 5.87 s at 0.950 (ncells 64: 5.75 s). Kept: cell 512, ncells 64 (32 is within the
 noise of the other changes below; revisit at 10M).
 
+The same after the kept commits below (snap/2b600d5, `exp/grid1.sh` -> `exp/grid1.out`, approx 0.95, wall s; pairs;
+bounds / search thread-s): cell 512 ncells 64: 3.53; 5.56e9; 0.64 / 9.35. 256 / 64: 3.35; 4.66e9; 0.85 / 8.10.
+256 / 128: 3.48. 128 / 128: 3.66; 3.93e9; 1.76 / 7.39. 128 / 256: 4.03. 128 / 512: 4.81. Finer cells need fewer
+pairs, but the bounds (every row against its cells' neighbours) grow with the number of cells. Cell 256 is 5 %
+faster on t1m; open until the 10M and Sapphire Rapids runs. The two-level k-means' sample and iterations
+(`exp/km.sh` on a copy reading `EN_KM_S` / `EN_KM_IT`, -> `exp/km.out`): 32 C x 4 (now): R 4,557, 3.53 s; 64 C x 4:
+4,384, 3.45 s; 32 C x 10: 4,341, 3.46 s; 64 C x 10: 4,251, 3.44 s; 128 C x 10: 3,978, 3.41 s (setup 0.36 -> 0.53 s);
+256 C x 20: 3,946, 3.87 s (setup 1.01 s). Better centres save 3 % at 1M, but 128 C x 10 passes over a quarter of
+the rows 10 times, 2.5 times the assignment of all rows; kept 32 C x 4 until the 10M run shows the setup's share.
+
 Rejected:
 - **One round of neighbours of neighbours** after a smaller budget (`exp/refine.py`, the 10,000 truth rows refined
   from the full table): R 2,000 -> recall 0.819 -> 0.883, R 3,132 -> 0.901 -> 0.938: short of 0.95 even from 0.90,
@@ -114,8 +124,57 @@ calibration 0.27 s, and of the CPU time bounds 0.65, search 9.43 (the FMA kernel
 
 Setup spikes again, now with the data in memory before the timing (the A/B script first read a memmap, whose
 first full pass inside the timing read Lustre: that explained the 12.5 s one): 2.66 and 2.17 s instead of 0.39 s
-in 2 of about 22 uninstrumented runs, none in 28 runs of a build that prints the phases. Open; `exp/spike3.sh`
-records user / system time and page faults around the call.
+in 2 of about 22 uninstrumented runs, none in 28 runs of a build that prints the phases. Cause (`exp/spike3-5.sh`:
+user / system time, page faults, context switches and `perf` around the call): unpinned OpenMP threads, two of
+them put on one CPU by the kernel while the others spin at a barrier; the instrumented build only changed the
+timing enough to hide it. 2b600d5 pins thread t to the t-th CPU of the caller's set for the call when there are as
+many threads as CPUs (eca-umap's rule) and restores the caller's mask after it: 16 of 16 runs 3.50-3.55 s, no spike.
+
+### S8: int8 residuals with VNNI in the v4 build (2026-12-06)
+
+The v4 build (now x86-64-v4 + `-mavx512vnni`; picked only on CPUs with `avx512_vnni`) bounds the distances from int8
+instead of float32; v3 is unchanged. Per cell and dimension a scale s_t = max |x_t - c_t| / 127 over the cell; a row
+is stored as rq = round((x - c) / s) + 128 (unsigned bytes, 4 dimensions a lane: `en_pack8`), with |x - c|^2, sum
+|rq|, |rq| and |x - c - s rq|. A query against a cell (`en_quant8`, once per row and searched cell): u = q - c,
+w = u s, wq = round(w / sw) with one scale sw = max |w| / 127. The tile kernel is `vpdpbusd` (6 rows x 16 rows, 4
+dimensions an instruction); |q - x|^2 = |u|^2 + |x - c|^2 - 2 u.(x - c) within the rigorous margin
+min(sw sum|rq|, 2 sw |eta| |rq|) + min(sum |u_t| s_t, 2 |u| |e|) (eta, e: the query's and the row's rounding; each
+term widened for float32), the Cauchy-Schwarz form checked only for groups the plain margin lets through. The bounds
+only filter: the candidates are ranked by the same double distances, so the output is the v3 build's bit for bit,
+and the calibration's exact search, run on the same path, finds the same budget. The packed copy: 68 bytes a row
+instead of 204 at 50 dimensions (1e8 rows: 6.8 instead of 20.4 GB).
+
+Probes first (`exp/kbench/kb.c`, inside the image): the kernel alone 0.372 against 1.113 ns a pair (3.0x).
+`exp/int8band.py` / `int8band2.py` (300 rows of t1m, R 4,500, rows that must be ranked exactly, median / p90): float32
+15 / 15; int8 plain margin 34 / 44; with the Cauchy-Schwarz minimum 27 / 35; a second int8 pass on eta (one more
+`vpdpbusd`) 24 / 30, both 21 / 26. At the true neighbours the query term is 0.015 and the data term 0.022 of the
+k-th squared distance.
+
+Measured (alternating fresh processes, sha256 of the output the same in every row; `exp/ab4.sh` - `ab6.sh` on dev
+EPYC 8224P, 4 threads; `runs/spr2.sh` on Xeon 8462Y+, 8 threads; t1m k 15, wall s):
+
+| build | Zen 4 0.95 | Zen 4 0.99 | Zen 4 exact 200k | SPR 0.95 | SPR 0.99 | SPR exact 200k |
+|---|---|---|---|---|---|---|
+| 2b600d5 v3 (AVX2 float32) | 3.51 | 5.86 | 1.79 | 1.68 | 2.76 | 0.83 |
+| 2b600d5 v4 (AVX-512 float32, S7) | 3.51 | - | 1.81 | 1.50 | 2.36 | 0.73 |
+| int8, plain margin (`snap/int8a`) | 3.02 | 4.19 | 1.55 | - | - | - |
+| int8, Cauchy-Schwarz margin (`snap/csb2`, kept) | 2.92 | 4.15 | 1.64 | 1.21 | 1.68 | 0.66 |
+
+Kept against float32 on the same CPU: 17 % (Zen 4) and 19.7 % (SPR, against S7's AVX-512) at recall 0.95, 29 % at
+0.99, 9-10 % exact. The plan asked for 20 % on both at 0.95; the owner kept it anyway (2026-12-06: faster in every
+case, same output, a third of the memory). Where it goes (Zen 4, 0.95, thread-s): search 9.36 -> 6.49, final ranking
+1.51 -> 2.30 (more rows within the looser bounds, each a cold row read: the plain margin's 2.81). S7 on SPR, now
+measured: AVX-512 float32 is 10 % faster than AVX2 there (Zen 4: the same).
+
+Rejected or fixed on the way:
+- **The final double distances for 8 rows at once**, transposed in registers (same operations, same order): fp32
+  1.52 -> 1.48 thread-s, int8 2.82 -> 2.68, wall within the noise: the step waits on memory, not arithmetic. Dropped.
+- **The Cauchy-Schwarz terms without their factor 2** (first `snap/csb`): narrower than the error, so a true neighbour
+  could be dropped; the first test failed at once. Its 2.68 s is void.
+- **The Cauchy-Schwarz margin for every group** (`snap/csb`): the exact search slowed (search 5.12 -> 5.66 thread-s,
+  most groups have no lane through); checked after the plain margin since.
+- **A second int8 pass on eta** (band 27 -> 24): one more `vpdpbusd` per 4 dimensions, while the kernel is about half
+  the search; not tried.
 
 ## 0.0.2: eca-doublet's search, in C (2026-12-06)
 
