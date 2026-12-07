@@ -160,6 +160,9 @@ static inline double en_d64(const float *x, const float *y, int d) {
 /* en_d64(x, row ids[j] of X) for j < m into out, four rows in the lanes of one vector: each lane sums in the same
  * order with the same roundings (a multiply, then an add: no fused multiply-add), so the same values */
 static void en_d64s(const float *x, const float *X, const int32_t *ids, int m, int d, double *out) {
+    for (int e = 0; e < m; e++) /* every row's lines requested first: they are seldom in cache */
+        for (int t = 0; t < d; t += 16) _mm_prefetch((const char *)(X + (size_t)ids[e] * d + t), _MM_HINT_T0);
+    for (int e = 0; e < m; e++) _mm_prefetch((const char *)(X + (size_t)ids[e] * d + d - 1), _MM_HINT_T0);
     int j = 0;
     for (; j + 4 <= m; j += 4) {
         const float *y0 = X + (size_t)ids[j] * d, *y1 = X + (size_t)ids[j + 1] * d, *y2 = X + (size_t)ids[j + 2] * d,
