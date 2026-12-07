@@ -948,8 +948,21 @@ static int en_calibrate(const en_index *ix, const float *X, int k, int threads, 
             orow[j] = j;
         }
     }
+    { /* the exact search in blocks of up to 24 consecutive sampled rows (of nearby cells; one or two of a cell would
+       * leave most of each 6-row tile empty) */
+        const int G = 24, nb2 = (S + G - 1) / G;
+        int *b2 = malloc(sizeof(int) * 3 * nb2);
+        if (!b2) goto done;
+        for (int b = 0; b < nb2; b++) {
+            b2[3 * b] = b * G;
+            b2[3 * b + 1] = (b + 1) * G < S ? (b + 1) * G : S;
+            b2[3 * b + 2] = -1;
+        }
+        int e = en_search(ix, X, k, threads, nb2, b2, G, sp, NULL, 0, 0, orow, NULL, NULL, ti, td, NULL, NULL, st);
+        free(b2);
+        if (e) goto done;
+    }
     if ((nblk = en_blocks(ix, sp, S, &blk, &maxnr)) < 0) goto done;
-    if (en_search(ix, X, k, threads, nblk, blk, maxnr, sp, NULL, 0, 0, orow, NULL, NULL, ti, td, NULL, NULL, st)) goto done;
     int fail = 0;
 #pragma omp parallel num_threads(threads) reduction(+ : fail)
     {
