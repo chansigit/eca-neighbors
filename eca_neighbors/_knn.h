@@ -714,8 +714,9 @@ static int en_search(const en_index *ix, const float *X, int k, int threads, int
         float *CPb = nbr ? en_alloc(sizeof(float) * (size_t)ngb * d * EN_W) : NULL;
         float *CPNb = nbr ? en_alloc(sizeof(float) * ngb * EN_W) : NULL;
         uint8_t *need = nbr ? malloc((size_t)maxnr * nc) : NULL;
+        int64_t *key = nbr ? malloc(sizeof(int64_t) * nc) : NULL;
         if (!bu || !bl || !scr || !tau || !bi || !cnt || !L || !ord || !band || !bid || !bdd || !nrow || !nkey || !srow ||
-            !hist || (nbr && (!cl || !cb || !CPb || !CPNb || !need)))
+            !hist || (nbr && (!cl || !cb || !CPb || !CPNb || !need || !key)))
             fail++;
 #pragma omp for schedule(dynamic, 1)
         for (int bb = 0; bb < nblk; bb++) {
@@ -735,12 +736,19 @@ static int en_search(const en_index *ix, const float *X, int k, int threads, int
                     uint8_t *nd = need + (size_t)r * nc;
                     const float *Lr = L + (size_t)r * Lw;
                     memset(nd, 0, nc);
-                    for (int64_t cum = 0; cum < R;) {
-                        int best = -1;
-                        for (int j = 0; j < nc; j++)
-                            if (!nd[j] && (best < 0 || Lr[j] < Lr[best] || (Lr[j] == Lr[best] && cl[j] < cl[best])))
-                                best = j;
-                        if (best < 0) break;
+                    /* (bound, cell) as one integer (bound >= 0: its bits order like it), INT64_MAX once taken; a
+                     * minimum and its place by two loops the compiler vectorizes */
+                    for (int j = 0; j < nc; j++) {
+                        int32_t lb;
+                        memcpy(&lb, Lr + j, 4);
+                        key[j] = (int64_t)lb << 32 | (uint32_t)cl[j];
+                    }
+                    for (int64_t cum = 0, taken = 0; cum < R && taken < nc; taken++) {
+                        int64_t mn = INT64_MAX;
+                        for (int j = 0; j < nc; j++) mn = key[j] < mn ? key[j] : mn;
+                        int best = 0;
+                        while (key[best] != mn) best++;
+                        key[best] = INT64_MAX;
                         nd[best] = 1;
                         cum += cnum[cl[best]];
                     }
@@ -899,7 +907,7 @@ static int en_search(const en_index *ix, const float *X, int k, int threads, int
             t_f += en_now() - t2w;
         }
         free(bu); free(bl); free(scr); free(tau); free(bi); free(cnt); free(L); free(ord); free(band); free(nrow);
-        free(nkey); free(srow); free(hist); free(cl); free(bid); free(bdd); free(cb); free(CPb); free(CPNb); free(need);
+        free(nkey); free(srow); free(hist); free(cl); free(bid); free(bdd); free(cb); free(CPb); free(CPNb); free(need); free(key);
     }
     st[0] += s_pairs; st[1] += s_kept; st[2] += s_sel; st[4] += s_need;
     st[6] += (int64_t)(t_b * 1e9); st[7] += (int64_t)(t_m * 1e9); st[8] += (int64_t)(t_f * 1e9);
