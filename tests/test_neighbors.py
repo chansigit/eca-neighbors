@@ -197,6 +197,17 @@ def test_avx512_build_same_as_avx2():
     assert _lib() is (_core if os.environ.get("ECA_NEIGHBORS_ARCH") == "v3" else _core_v4)
 
 
+def test_threads_pinned_for_the_call_only():
+    """one thread per CPU of the caller's set: pinned during the call (en_pin), the caller's set back after it, the
+    same result as one thread"""
+    cpus = os.sched_getaffinity(0)
+    X = blobs(5000, 8, seed=4)
+    got = knn(X, 7, num_threads=len(cpus), approx=True, cell=64)
+    assert os.sched_getaffinity(0) == cpus
+    one = knn(X, 7, num_threads=1, approx=True, cell=64)
+    assert np.array_equal(got[0], one[0]) and np.array_equal(got[1], one[1])
+
+
 def test_snn_is_seurats_jaccard():
     rng = np.random.default_rng(2)
     n, k = 60, 6

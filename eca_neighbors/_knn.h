@@ -22,6 +22,9 @@
 #ifndef ECA_NEIGHBORS_KNN_H
 #define ECA_NEIGHBORS_KNN_H
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE /* sched_getaffinity, pthread_setaffinity_np */
+#endif
 #include <float.h>
 #include <immintrin.h>
 #include <math.h>
@@ -30,6 +33,10 @@
 #include <string.h>
 #ifdef _OPENMP
 #include <omp.h>
+#endif
+#if defined(__linux__) && defined(_OPENMP)
+#include <pthread.h>
+#include <sched.h>
 #endif
 
 #define EN_W 16 /* candidates per group: two AVX2 vectors */
@@ -1043,6 +1050,39 @@ static int en_knn(const float *X, int n, int d, int k, int threads, int cell, in
                   int64_t budget, int M, int64_t *idx, double *dist, int32_t *idx32, float *dist32,
                   const uint8_t *marked, int32_t *counts, int64_t *stats);
 
+/* When the team has one thread per CPU of the calling thread's CPU set, thread t runs only on the t-th of those CPUs
+ * for the call (en_pin returns 1; en_unpin gives every thread the set back). Unpinned, the threads that spin at the
+ * barriers get stacked on one CPU by the scheduler now and then: the index build of Tahoe 1M took 3-12 s instead of
+ * 0.4 s in 9 of 16 runs on 4 CPUs (docs/experiments.md; eca-umap's "Threads and NUMA nodes"). With fewer threads than
+ * CPUs nothing is pinned, and a call from inside a pinned call (one CPU) keeps it. Every parallel region here runs
+ * with all the threads (or fewer on tiny inputs: the first ones, still pinned), so libgomp keeps the same threads. */
+#if defined(__linux__) && defined(_OPENMP)
+static int en_pin(int threads, cpu_set_t *set) {
+    if (threads < 2 || omp_in_parallel() || sched_getaffinity(0, sizeof(*set), set) || CPU_COUNT(set) != threads)
+        return 0;
+    int cpus[CPU_SETSIZE], nc = 0, full = 0;
+    for (int c = 0; c < CPU_SETSIZE; c++)
+        if (CPU_ISSET(c, set)) cpus[nc++] = c;
+#pragma omp parallel num_threads(threads)
+    {
+        if (omp_get_num_threads() == threads) {
+            cpu_set_t one;
+            CPU_ZERO(&one);
+            CPU_SET(cpus[omp_get_thread_num()], &one);
+            pthread_setaffinity_np(pthread_self(), sizeof(one), &one);
+        }
+#pragma omp master
+        full = omp_get_num_threads() == threads;
+    }
+    return full;
+}
+
+static void en_unpin(int threads, const cpu_set_t *set) {
+#pragma omp parallel num_threads(threads)
+    pthread_setaffinity_np(pthread_self(), sizeof(*set), set);
+}
+#endif
+
 /* each cell's M nearest other cells by their centres (the exact search), C x M; NULL when out of memory */
 static int32_t *en_cell_nbrs(const en_index *ix, int M, int threads) {
     int32_t *nbr = malloc(sizeof(int32_t) * (size_t)ix->C * M);
@@ -1068,6 +1108,10 @@ static int en_knn(const float *X, int n, int d, int k, int threads, int cell, in
     if (threads < 1) threads = 1;
     if (cell < 16) cell = 16;
     en_lut_init();
+#if defined(__linux__) && defined(_OPENMP)
+    cpu_set_t pin_set;
+    const int pinned = en_pin(threads, &pin_set);
+#endif
     int ret = -1, nblk, maxnr;
     int64_t st[EN_NSTATS] = {0};
     double t0 = en_now();
@@ -1075,7 +1119,7 @@ static int en_knn(const float *X, int n, int d, int k, int threads, int cell, in
     int *blk = NULL;
     int32_t *nbr = NULL;
     int64_t R = 0;
-    if (en_index_build(X, n, d, cell, approx, threads, &ix)) return -1;
+    if (en_index_build(X, n, d, cell, approx, threads, &ix)) goto done; /* ix zeroed: freeing it again is a no-op */
     st[3] = ix.C;
     if (approx && M > ix.C - 1) M = ix.C - 1;
     if (approx && M >= 1) {
@@ -1103,6 +1147,9 @@ done:
     en_index_free(&ix);
     free(blk);
     free(nbr);
+#if defined(__linux__) && defined(_OPENMP)
+    if (pinned) en_unpin(threads, &pin_set);
+#endif
     return ret;
 }
 
