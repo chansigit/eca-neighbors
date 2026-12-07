@@ -23,6 +23,53 @@ Machine: the session's allocation on sh02-06n71 (Intel Xeon Gold 5118, 2.3 GHz, 
 with other jobs: the load is printed with every line. CPU seconds (process time) are the stable number; wall clock
 moves with the load.
 
+## 0.0.3: approximate search (2026-12-06, branch `approx`)
+
+Owner 2026-12-06: the next version adds an approximate search, the fastest anywhere at the same recall; default
+recall 0.95, the exact search stays the default (eca-rsi's decision 0035), CPU first, GPU in 0.0.4. Runs in
+`runs/eca-neighbors-ann-20261206/` (bench_ann.py: one all-points run, end to end, index included; recall against
+exact neighbours of 10,000 seeded rows from truth_faiss.py: faiss brute force, then ranked in double).
+
+Inputs added: Tahoe-100M's PCs (`runs/eca-leiden-scale-20261206/pcs`, 50 dims, read only), nested subsets in that
+directory's seed-0 file order: t1m 1,067,882 rows (18 files), t10m 10,014,612 (141), tall 95,624,334 (1,344).
+
+**S1 (ac342cd), no change in results.** The index (k-means cells, sorted and packed rows) built apart from the
+search; the copy of the query matrix gone (rows read through `qid`); `compact=True` returns int32 and float32.
+knn and knn_counts equal to the 0.0.2 wheel bit for bit on ln k 14, scrub k 212 and 150,000 rows of bigh k 29, at
+1 and 4 threads.
+
+**S2-S4 (28cf7f3), the approximate search.** Two-level k-means (sqrt(n / cell) top centres, then cells of about
+`cell` rows in each top cluster: n x 2 sqrt(n / cell) distances instead of n x n / cell); each cell's 64 nearest
+cells by centre (the exact search on the centres); a block of rows of one cell searches that cell and those 64,
+each row the ones nearest it by its lower bound until they hold R rows, and the exact k nearest among their rows
+come back. Inside a searched cell no true neighbour is lost (the bounds only drop rows beyond the k-th nearest
+found), so a true neighbour is found exactly when its cell is searched: on 4,000 rows sampled one per stratum of
+the sorted positions, whose exact neighbours the exact search finds, the recall of every R is known exactly, and R
+is the smallest that reaches the target. Bitwise the same at 1-4 threads (test).
+
+First numbers, k 15, 4 threads, EPYC 8224P (dev partition), wall s, recall measured on the 10,000 truth rows:
+
+| t1m (1,067,882 x 50) | wall | recall | R |
+|---|---|---|---|
+| exact | 37.4 | 1 | |
+| approx 0.90 | 5.17 | 0.9006 | 3,132 |
+| approx 0.95 | 5.75 | 0.9493 | 4,557 |
+| approx 0.99 | 8.43 | 0.9903 | 11,535 |
+| pynndescent 0.8.0 (scanpy's), defaults | 17.1 | 0.9128 | |
+| hnswlib 0.8.0 M 16 efc 100, ef 24 / 48 / 96 | 56.6 / 63.5 / 80.7 | 0.924 / 0.970 / 0.989 | |
+| faiss 1.16.1 HNSW M 16 efc 100, ef 24 / 48 / 96 | 54.0 / 70.7 / 78.0 | 0.924 / 0.969 / 0.988 | |
+| faiss NN-descent K 32, 10 iterations | 148.7 | 0.931 | |
+
+At 0.95 that is 3.0x faster than pynndescent at 0.91 and 11x faster than HNSW at 0.97. The 0.95 run's time at
+4,557 rows a row: setup 0.39 s, calibration 0.64 s, and of the CPU time 1.27 s bounds, 14.3 s search, 3.2 s the
+final ranking. Lymph_Node (smaller, 234 cells): exact 2.06 s, approx 0.90 / 0.95 / 0.99 0.99 / 1.09 / 1.24 s
+(2 threads); bigh (411,827, 792 cells): exact 4.52 s, approx 0.95 2.14 s. The measured recall is 0.0006-0.0008
+below the target on t1m and ln (another sample than the calibration's; within its sampling error, 0.003).
+
+Seen once each: the setup took 3.4-5.1 s instead of 0.25-0.6 s in 3 of 12 fresh processes on the dev nodes (CPU
+time with it, so not waiting), never in 5 repeats on the session's node. bench_ann.py now records system time and
+page faults to see whether it is the kernel (page compaction; transparent huge pages are `always` there).
+
 ## 0.0.2: eca-doublet's search, in C (2026-12-06)
 
 Owner 2026-12-06: "要把它的做法搬到 eca-neighbors". Scripts and outputs in
