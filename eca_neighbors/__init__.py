@@ -62,8 +62,9 @@ def knn(X, k, num_threads=None, cell=CELL, approx=False, recall=0.95, compact=Fa
     and any cell. Inputs far from the origin widen the float32 error bounds: still exact, slower (centre them).
     compact: int32 indices and float32 distances (half the memory; the same neighbours).
     approx: an approximate search, much faster on large inputs: each row searches only the k-means cells nearest to
-    it until they hold a row budget, calibrated on 4,000 sampled rows so that on average a fraction `recall` of their
-    true k nearest is found (the calibration is exact for the sample). Distances are exact and nearest first, ties
+    it (among its cell's 64 nearest, doubled while too few reach `recall`) until they hold a row budget, calibrated on
+    4,000 sampled rows so that on average a fraction `recall` of their true k nearest is found (the calibration is
+    exact for the sample). Distances are exact and nearest first, ties
     by index; the result is still the same for any num_threads (not for any cell). The exact search when no budget
     reaches `recall` or the input is small."""
     X = _checked(X, k)

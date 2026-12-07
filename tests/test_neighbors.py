@@ -138,7 +138,8 @@ def found(idx, want):
 def test_approximate_search():
     """approx: the same for any number of threads; with every cell a candidate and a budget of all the rows, the
     exact result; a larger budget never loses a true neighbour; the calibrated recall close to the target; exact
-    distances in order; knn_counts the same neighbours counted."""
+    distances in order; the neighbour cells doubled until the target is reachable; knn_counts the same neighbours
+    counted."""
     from eca_neighbors import _core
 
     X = blobs(20000, 10, seed=5, dup=300)
@@ -161,6 +162,11 @@ def test_approximate_search():
         prev = f
     full = _core.knn(X, k, 2, 64, False, True, 0.9, len(X) - 1, 100000)
     assert full[2][9] == len(X) - 1 and np.array_equal(full[0], exact) and np.array_equal(full[1], edist)
+    dbl = _core.knn(X, k, 2, 64, False, True, 0.99, 0, 1)  # one neighbour cell cannot reach 0.99: M doubled
+    M = int(dbl[2][12])
+    assert M > 1 and dbl[2][9] > 0 and dbl[2][10] / 1e6 >= 0.99 and found(dbl[0], exact).mean() / k > 0.98
+    same = _core.knn(X, k, 3, 64, False, True, 0.99, 0, M)
+    assert same[2][12] == M and np.array_equal(same[0], dbl[0]) and np.array_equal(same[1], dbl[1])
     marked = np.arange(len(X)) % 3 == 0
     c = knn_counts(X, k, marked, num_threads=2, cell=64, approx=True, recall=0.9)
     assert np.array_equal(c, marked[idx].sum(1))

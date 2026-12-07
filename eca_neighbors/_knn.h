@@ -822,8 +822,8 @@ static int en_blocks(const en_index *ix, const int32_t *bp, int m, int **blkp, i
 /* search statistics, EN_NSTATS int64: candidate pairs computed (x16 lanes, padding included), candidates kept,
  * threshold selections, k-means cells, pairs a prefix per row would compute, then nanoseconds: setup (k-means,
  * packing, neighbour cells; wall), summed over threads: bounds, search, final selection; then the row budget R (0:
- * exact search), the recall the calibration predicts for it (x 1e6), calibration (wall ns) */
-#define EN_NSTATS 12
+ * exact search), the recall the calibration predicts for it (x 1e6), calibration (wall ns), neighbour cells M */
+#define EN_NSTATS 13
 
 /* The search of the entries in blocks (en_blocks; bp NULL: every sorted position) for their k nearest other rows.
  * nbr NULL: exact, every cell searched as the bounds require. nbr (M neighbour cells per cell): approximate, each row
@@ -1159,17 +1159,20 @@ static int en_cmp_i64(const void *a, const void *b) {
 
 #define EN_CALIB 4000 /* rows sampled to calibrate the approximate search */
 
-/* The row budget of the approximate search: the smallest R whose recall (true neighbours found / k, averaged) on
- * EN_CALIB rows is at least `recall`. The rows: one drawn in each of EN_CALIB equal ranges of sorted positions (by
+static int32_t *en_cell_nbrs(const en_index *ix, int M, int threads);
+
+/* The neighbour cells and row budget of the approximate search: the smallest R whose recall (true neighbours found /
+ * k, averaged) on EN_CALIB rows is at least `recall` over each cell's *Mp nearest cells; *Mp doubled (up to C - 1)
+ * while no budget reaches it (Tahoe, k 15, 0.95: 64 cells reach 0.993 of the neighbours at 1M rows, 0.944 at 10M). The rows: one drawn in each of EN_CALIB equal ranges of sorted positions (by
  * cell, so cells in proportion to their rows; splitmix64, fixed seed); their exact neighbours from the exact search.
  * Inside a searched cell no true neighbour is lost (the bounds only drop rows farther than the k-th nearest found),
  * so a true neighbour is found exactly when its cell is searched: when the rows of the cells before it in the row's
  * order (en_search) are fewer than R. R is the smallest budget at which enough of those counts fall below it, and
- * the predicted recall is exact for the sample. Returns 0, 1 when no budget reaches `recall` (true neighbours outside
- * the candidate cells), -1 when out of memory. */
-static int en_calibrate(const en_index *ix, const float *X, int k, int threads, const int32_t *nbr, int M,
+ * the predicted recall is exact for the sample. *nbrp: the C x *Mp neighbour cells (en_cell_nbrs), the caller frees
+ * it. Returns 0, 1 when no budget reaches `recall` even over C - 1 cells, -1 when out of memory. */
+static int en_calibrate(const en_index *ix, const float *X, int k, int threads, int32_t **nbrp, int *Mp,
                         double recall, int64_t *Rout, double *pred) {
-    const int n = ix->n, d = ix->d, S = n < EN_CALIB ? n : EN_CALIB, nc = M + 1, ngb = (nc + EN_W - 1) / EN_W;
+    const int n = ix->n, d = ix->d, S = n < EN_CALIB ? n : EN_CALIB;
     const double mc = (4.0 * d + 8.0) * ldexp(1.0, -24);
     int ret = -1, nblk, maxnr;
     int32_t *sp = malloc(sizeof(int32_t) * S), *orow = malloc(sizeof(int32_t) * S);
@@ -1201,56 +1204,66 @@ static int en_calibrate(const en_index *ix, const float *X, int k, int threads, 
         if (e) goto done;
     }
     if ((nblk = en_blocks(ix, sp, S, &blk, &maxnr)) < 0) goto done;
-    int fail = 0;
+    for (;; *Mp = 2 * *Mp < ix->C - 1 ? 2 * *Mp : ix->C - 1) {
+        const int M = *Mp, nc = M + 1, ngb = (nc + EN_W - 1) / EN_W;
+        free(*nbrp);
+        const int32_t *nbr = *nbrp = en_cell_nbrs(ix, M, threads);
+        if (!nbr) goto done;
+        int fail = 0;
 #pragma omp parallel num_threads(threads) reduction(+ : fail)
-    {
-        int32_t *cl = malloc(sizeof(int32_t) * nc);
-        float *cb = en_alloc(sizeof(float) * (size_t)nc * d), *CPb = en_alloc(sizeof(float) * (size_t)ngb * d * EN_W);
-        float *CPNb = en_alloc(sizeof(float) * ngb * EN_W), *L = en_alloc(sizeof(float) * (size_t)maxnr * ngb * EN_W);
-        en_key *o = malloc(sizeof(en_key) * nc);
-        int64_t *cum = malloc(sizeof(int64_t) * nc);
-        if (!cl || !cb || !CPb || !CPNb || !L || !o || !cum) fail++;
+        {
+            int32_t *cl = malloc(sizeof(int32_t) * nc);
+            float *cb = en_alloc(sizeof(float) * (size_t)nc * d), *CPb = en_alloc(sizeof(float) * (size_t)ngb * d * EN_W);
+            float *CPNb = en_alloc(sizeof(float) * ngb * EN_W), *L = en_alloc(sizeof(float) * (size_t)maxnr * ngb * EN_W);
+            en_key *o = malloc(sizeof(en_key) * nc);
+            int64_t *cum = malloc(sizeof(int64_t) * nc);
+            if (!cl || !cb || !CPb || !CPNb || !L || !o || !cum) fail++;
 #pragma omp for schedule(dynamic, 1)
-        for (int bb = 0; bb < nblk; bb++) {
-            if (fail) continue;
-            const int a = blk[3 * bb], nr = blk[3 * bb + 1] - a;
-            en_cands(ix, blk[3 * bb + 2], nbr, M, cl, cb, CPb, CPNb);
-            en_bounds(ix, X, sp, a, nr, CPb, CPNb, ngb, mc, L, ngb * EN_W);
-            for (int r = 0; r < nr; r++) {
-                for (int j = 0; j < nc; j++) { /* en_search's order: by bound, ties to the lower cell */
-                    o[j].key = L[(size_t)r * ngb * EN_W + j];
-                    o[j].c = cl[j];
-                }
-                qsort(o, nc, sizeof(en_key), en_cmp_key);
-                int64_t before = 0;
-                for (int j = 0; j < nc; j++) { /* cum[j]: rows of the cells before cl[j] */
-                    int u = 0;
-                    while (cl[u] != o[j].c) u++;
-                    cum[u] = before;
-                    before += ix->cnum[o[j].c];
-                }
-                for (int e = 0; e < k; e++) {
-                    int c = ix->rc[ti[(size_t)(a + r) * k + e]], u = 0;
-                    while (u < nc && cl[u] != c) u++;
-                    v[(size_t)(a + r) * k + e] = u < nc ? cum[u] : INT64_MAX;
+            for (int bb = 0; bb < nblk; bb++) {
+                if (fail) continue;
+                const int a = blk[3 * bb], nr = blk[3 * bb + 1] - a;
+                en_cands(ix, blk[3 * bb + 2], nbr, M, cl, cb, CPb, CPNb);
+                en_bounds(ix, X, sp, a, nr, CPb, CPNb, ngb, mc, L, ngb * EN_W);
+                for (int r = 0; r < nr; r++) {
+                    for (int j = 0; j < nc; j++) { /* en_search's order: by bound, ties to the lower cell */
+                        o[j].key = L[(size_t)r * ngb * EN_W + j];
+                        o[j].c = cl[j];
+                    }
+                    qsort(o, nc, sizeof(en_key), en_cmp_key);
+                    int64_t before = 0;
+                    for (int j = 0; j < nc; j++) { /* cum[j]: rows of the cells before cl[j] */
+                        int u = 0;
+                        while (cl[u] != o[j].c) u++;
+                        cum[u] = before;
+                        before += ix->cnum[o[j].c];
+                    }
+                    for (int e = 0; e < k; e++) {
+                        int c = ix->rc[ti[(size_t)(a + r) * k + e]], u = 0;
+                        while (u < nc && cl[u] != c) u++;
+                        v[(size_t)(a + r) * k + e] = u < nc ? cum[u] : INT64_MAX;
+                    }
                 }
             }
+            free(cl); free(cb); free(CPb); free(CPNb); free(L); free(o); free(cum);
         }
-        free(cl); free(cb); free(CPb); free(CPNb); free(L); free(o); free(cum);
-    }
-    if (fail) goto done;
-    {
-        const int64_t tot = (int64_t)S * k;
-        qsort(v, tot, sizeof(int64_t), en_cmp_i64);
-        int64_t want = (int64_t)ceil(recall * (double)tot - 1e-9);
-        if (want < 1) want = 1;
-        if (want > tot) want = tot;
-        if (v[want - 1] == INT64_MAX) { ret = 1; goto done; }
-        int64_t R = v[want - 1] + 1, got = 0;
-        if (R < k + 1) R = k + 1;
-        while (got < tot && v[got] < R) got++;
-        *Rout = R;
-        *pred = (double)got / (double)tot;
+        if (fail) goto done;
+        {
+            const int64_t tot = (int64_t)S * k;
+            qsort(v, tot, sizeof(int64_t), en_cmp_i64);
+            int64_t want = (int64_t)ceil(recall * (double)tot - 1e-9);
+            if (want < 1) want = 1;
+            if (want > tot) want = tot;
+            if (v[want - 1] == INT64_MAX) {
+                if (M >= ix->C - 1) { ret = 1; goto done; }
+                continue;
+            }
+            int64_t R = v[want - 1] + 1, got = 0;
+            if (R < k + 1) R = k + 1;
+            while (got < tot && v[got] < R) got++;
+            *Rout = R;
+            *pred = (double)got / (double)tot;
+        }
+        break;
     }
     ret = 0;
 done:
@@ -1335,17 +1348,18 @@ static int en_knn(const float *X, int n, int d, int k, int threads, int cell, in
     st[3] = ix.C;
     if (approx && M > ix.C - 1) M = ix.C - 1;
     if (approx && M >= 1) {
-        if (!(nbr = en_cell_nbrs(&ix, M, threads))) goto done;
         double tc = en_now(), pred = 0;
-        if (budget > 0)
+        if (budget > 0) {
+            if (!(nbr = en_cell_nbrs(&ix, M, threads))) goto done;
             R = budget;
-        else {
-            int c = en_calibrate(&ix, X, k, threads, nbr, M, recall, &R, &pred);
+        } else {
+            int c = en_calibrate(&ix, X, k, threads, &nbr, &M, recall, &R, &pred);
             if (c < 0) goto done;
             if (c > 0) R = 0;
         }
         st[10] = (int64_t)(pred * 1e6);
         st[11] = (int64_t)((en_now() - tc) * 1e9);
+        st[12] = M;
         if (R >= n) R = 0;
         if (!R) { free(nbr); nbr = NULL; st[10] = 1000000; }
     }

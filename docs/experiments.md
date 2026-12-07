@@ -176,6 +176,51 @@ Rejected or fixed on the way:
 - **A second int8 pass on eta** (band 27 -> 24): one more `vpdpbusd` per 4 dimensions, while the kernel is about half
   the search; not tried.
 
+### S9: 10M rows and all of Tahoe; the neighbour cells doubled (2026-12-07)
+
+The first run on all of Tahoe (`runs/tall2.sh`, 95.6M x 50, k 15, recall 0.95, whole EPYC 8224P node, 24 threads,
+`snap/4956414`) hit its 1 h limit with no output. (`bench_ann.py` imported `_core`, the v3 build, whatever the CPU:
+that run and the 10M ones through it below were float32 v3; it takes `_lib()` since.) On 10M rows (`runs/t10m-dev-4956414.txt`, dev EPYC 8224P, 4
+threads) the cause showed: budget R 0, the exact search, 1,912 s (recall 1.0; setup 4.6 s, calibration 1.7 s). The
+calibration found no budget: over each cell's 64 nearest cells (M) too few of the sampled rows' true neighbours could
+be reached. `exp/calM.py` (`snap/calM`, prints the reach and the budgets, then stops; dev, 4 threads):
+
+| rows (cells) | M | reach | R for 0.90 | 0.95 | 0.98 | 0.99 |
+|---|---|---|---|---|---|---|
+| 1M (2,066) | 64 | 0.9926 | 3,132 | 4,557 | 7,089 | 11,535 |
+| | 128 | 0.9946 | 3,116 | 4,518 | 6,923 | 10,163 |
+| | 256 | 0.9962 | 3,104 | 4,469 | 6,743 | 9,397 |
+| | 512 | 0.9975 | 3,082 | 4,436 | 6,556 | 8,834 |
+| | 1024 | 0.9991 | 3,072 | 4,413 | 6,468 | 8,459 |
+| 10M (19,490) | 64 | 0.9438 | 13,193 | - | - | - |
+| | 128 | 0.9844 | 11,391 | 18,224 | 36,587 | - |
+| | 256 | 0.9946 | 11,157 | 17,162 | 28,309 | 42,028 |
+| | 512 | 0.9970 | 11,055 | 16,896 | 27,346 | 38,059 |
+| | 1024 | 0.9983 | 11,000 | 16,734 | 26,707 | 36,233 |
+
+The budget for 0.95 grows with the input (4,557 rows at 1M, 18,224 at 10M), and so does the reach M needs. More cells
+than needed cost more in bounds than the smaller budget saves (`exp/Mtime.py`, `snap/4956414` with M set, recall
+0.95, wall s; thread-s for bounds / search / final ranking):
+
+| input | M | wall | R | recall | bounds | search | final |
+|---|---|---|---|---|---|---|---|
+| t1m | 64 | 2.91 | 4,557 | 0.9492 | 0.5 | 6.5 | 2.2 |
+| t1m | 128 | 2.99 | 4,518 | 0.9497 | 0.8 | 6.5 | 2.3 |
+| t1m | 256 | 3.17 | 4,469 | 0.9495 | 1.2 | 6.6 | 2.3 |
+| t1m | 512 | 3.57 | 4,436 | 0.9493 | 2.2 | 6.8 | 2.3 |
+| t10m | 128 | 57.56 | 18,224 | 0.9495 | 15.9 | 162.8 | 27.1 |
+| t10m | 256 | 59.10 | 17,162 | 0.9495 | 23.4 | 160.7 | 27.5 |
+| t10m | 512 | 63.44 | 16,896 | 0.9500 | 36.7 | 163.2 | 27.6 |
+
+Kept: the calibration starts at 64 cells and doubles M (up to C - 1) while no budget reaches the recall, the sample's
+exact neighbours computed once; the exact search only when even C - 1 cells do not reach it. The smallest M that
+reaches is also the fastest above. M is search statistic 12. On t10m (`exp/Mab.out`, alternating fresh processes, dev,
+4 threads, v4) it picks M 128 and gives the output of M 128 set by hand bit for bit (the same sha256), 57.79 / 57.64 s
+against 57.62 / 57.53 s; the extra round costs 0.27 s of calibration (1.62 against 1.35 s). The same t10m search on
+the v3 build (through `bench_ann.py`, one run, `exp/Mdbl.out`): 86.90 s, so int8 saves 34 % at 10M (17 % at 1M, S8).
+Tests (`snap/Mdbl`, dev EPYC 8224P): 20 passed on v4 and on v3; the new test sets one neighbour cell at recall 0.99 and
+checks that M is doubled and gives the same result as that M set directly.
+
 ## 0.0.2: eca-doublet's search, in C (2026-12-06)
 
 Owner 2026-12-06: "要把它的做法搬到 eca-neighbors". Scripts and outputs in
