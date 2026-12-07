@@ -249,7 +249,7 @@ t10m every rival loses recall at its settings and we do not (the budget is calib
 slower at 0.797, hnswlib 17x slower at 0.905, faiss 27x slower at 0.939 and 25x slower at 0.987 than our 0.99. The
 int8 v4 build against float32 v3 at 24 threads: 16 % faster on t1m, 32 % on t10m (the dev runs at 4 threads: 17 %,
 34 %). Our peak memory is the lowest (the input alone is 0.2 / 2.0 GB). Each eca setting's 3 runs give the same recall to
-the last digit. Not run here: Annoy (below), ParlayANN, brisc (S0's list); faiss HNSW and
+the last digit. Not run here: Annoy and ParlayANN (below, at 4 threads), brisc (S0's list); faiss HNSW and
 NN-descent lost at 4 threads already (S2-S4 table).
 
 **Annoy 1.17.3** (`runs/annoy1.txt`, dev EPYC 8224P, 4 threads, t1m, k 15, end to end; job 55077265). Annoy has no
@@ -265,6 +265,21 @@ thread, 0.69 s on 4). eca (37589e4) in the same allocation: 0.95 2.94 s (recall 
 
 Annoy's best (0.975) took 40x our 0.99 time (2.26 GB against our 0.61); at 0.78 it is 21x slower than our 0.95.
 Not run on t10m.
+
+**ParlayANN** (cmuparlay/ParlayANN a48c6a3, `runs/parlay1.txt`, job 55079587, the same dev node and setting). Its
+Python bindings do not compile at that commit (`is_metric` and `PointRange` changed under them), so its C++ apps,
+built for znver4 (gcc 14, homegrown scheduler, PARLAY_NUM_THREADS=4). Each builds a graph on all rows, then sweeps
+beam widths over the 10,000 truth rows (k 16: the row itself and 15). All rows' time = build + 1,067,882 / QPS:
+an estimate, not end to end. Recall converted to ours (self excluded): (16 r16 - 1) / 15.
+
+| ParlayANN | build s | recall | all rows s (est.) | peak GB |
+|---|---|---|---|---|
+| Vamana R 32 L 64 alpha 1.2 (its docs) | 64.9 | 0.955 / 0.990 | 85.5 / 112.7 | 0.61 |
+| Vamana R 64 L 128 alpha 1.2 | 113.9 | 0.951 / 0.990 | 138.5 / 148.9 | 0.91 |
+| pyNNDescent R 40, 10 clusterings of 100, alpha 1.2, delta 0.05 (docs) | 153.1 | 0.948 / 0.990 | 173.7 / 183.3 | 5.64 |
+
+Its best, Vamana R 32, is 29x our 0.95 time (2.94 s) and 27x our 0.99 time (4.16 s), about where hnswlib is at 4
+threads (S2-S4 table). Its HNSW app has no Makefile (CMake only) and was not built.
 
 ## 0.0.2: eca-doublet's search, in C (2026-12-06)
 
