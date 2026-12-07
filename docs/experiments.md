@@ -249,8 +249,22 @@ t10m every rival loses recall at its settings and we do not (the budget is calib
 slower at 0.797, hnswlib 17x slower at 0.905, faiss 27x slower at 0.939 and 25x slower at 0.987 than our 0.99. The
 int8 v4 build against float32 v3 at 24 threads: 16 % faster on t1m, 32 % on t10m (the dev runs at 4 threads: 17 %,
 34 %). Our peak memory is the lowest (the input alone is 0.2 / 2.0 GB). Each eca setting's 3 runs give the same recall to
-the last digit. Not run here: Annoy, ParlayANN, brisc (S0's list); faiss HNSW and
+the last digit. Not run here: Annoy (below), ParlayANN, brisc (S0's list); faiss HNSW and
 NN-descent lost at 4 threads already (S2-S4 table).
+
+**Annoy 1.17.3** (`runs/annoy1.txt`, dev EPYC 8224P, 4 threads, t1m, k 15, end to end; job 55077265). Annoy has no
+batch query: bench_ann.py now splits the rows over the threads (its query releases the GIL: 100k rows 2.36 s on 1
+thread, 0.69 s on 4). eca (37589e4) in the same allocation: 0.95 2.94 s (recall 0.9493), 0.99 4.16 s (0.9903).
+
+| Annoy | wall s | recall | peak GB |
+|---|---|---|---|
+| 10 trees | 17.8 | 0.405 | 1.58 |
+| 25 trees | 34.2 | 0.628 | 1.82 |
+| 50 trees | 62.2 | 0.784 | 2.26 |
+| 50 trees, search_k 5,000 | 167.4 | 0.975 | 2.26 |
+
+Annoy's best (0.975) took 40x our 0.99 time (2.26 GB against our 0.61); at 0.78 it is 21x slower than our 0.95.
+Not run on t10m.
 
 ## 0.0.2: eca-doublet's search, in C (2026-12-06)
 
