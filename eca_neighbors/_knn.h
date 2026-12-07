@@ -108,29 +108,27 @@ static float en_select_scalar(float *a, int m, int r) {
 }
 
 /* the r-th smallest (0-based) of a[0..m) (no NaN), reordering a: quickselect partitioning 8 values at a time into
- * those below and above the pivot (AVX2 compress stores, en_lut), the scalar one below 32 values */
+ * those below and above the pivot (AVX2 compress stores, en_lut; the last 8 masked: a must have 7 floats of room
+ * past m), the scalar one from 8 values down */
 static float en_select(float *a, int m, int r) {
     if (m > 4096) return en_select_scalar(a, m, r);
     float b0[m + 8], b1[m + 8], b2[m + 8], *buf[3] = {b0, b1, b2}, *src = a;
     int cur = -1; /* src = buf[cur], or a */
-    while (m > 32) {
+    while (m > 8) {
         const float x = src[0], y = src[m / 2], z = src[m - 1];
         const float p = fmaxf(fminf(x, y), fminf(fmaxf(x, y), z)); /* median of three */
         float *lt = buf[cur == 0 ? 1 : 0], *gt = buf[cur == 2 ? 1 : 2];
         const __m256 pv = _mm256_set1_ps(p);
-        int nl = 0, ng = 0, i = 0;
-        for (; i + 8 <= m; i += 8) {
+        int nl = 0, ng = 0;
+        for (int i = 0; i < m; i += 8) {
+            const int valid = m - i >= 8 ? 0xFF : (1 << (m - i)) - 1;
             __m256 v = _mm256_loadu_ps(src + i);
-            int ml = _mm256_movemask_ps(_mm256_cmp_ps(v, pv, _CMP_LT_OQ));
-            int mg = _mm256_movemask_ps(_mm256_cmp_ps(v, pv, _CMP_GT_OQ));
+            int ml = _mm256_movemask_ps(_mm256_cmp_ps(v, pv, _CMP_LT_OQ)) & valid;
+            int mg = _mm256_movemask_ps(_mm256_cmp_ps(v, pv, _CMP_GT_OQ)) & valid;
             _mm256_storeu_ps(lt + nl, _mm256_permutevar8x32_ps(v, _mm256_loadu_si256((const __m256i *)en_lut[ml])));
             _mm256_storeu_ps(gt + ng, _mm256_permutevar8x32_ps(v, _mm256_loadu_si256((const __m256i *)en_lut[mg])));
             nl += __builtin_popcount(ml);
             ng += __builtin_popcount(mg);
-        }
-        for (; i < m; i++) {
-            if (src[i] < p) lt[nl++] = src[i];
-            else if (src[i] > p) gt[ng++] = src[i];
         }
         if (r < nl) { src = lt; m = nl; }
         else if (r < m - ng) return p;
