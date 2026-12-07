@@ -24,7 +24,7 @@ def _threads(num_threads):
     return max(1, len(os.sched_getaffinity(0)) if num_threads is None else int(num_threads))
 
 
-def knn(X, k, num_threads=None, cell=CELL, compact=False):
+def knn(X, k, num_threads=None, cell=CELL, approx=False, recall=0.95, compact=False):
     """Each row's k nearest other rows of X by Euclidean distance.
 
     X: rows x dimensions (1 to 1024), searched as float32. k: 1 <= k < rows. num_threads: default the CPUs of the
@@ -32,26 +32,41 @@ def knn(X, k, num_threads=None, cell=CELL, compact=False):
     Returns (indices int64 rows x k, distances float64 rows x k): nearest first by the squared distance summed in
     double over the float32 values, ties by index; the distances are its square roots. The same for any num_threads
     and any cell. Inputs far from the origin widen the float32 error bounds: still exact, slower (centre them).
-    compact: int32 indices and float32 distances (half the memory; the same neighbours)."""
+    compact: int32 indices and float32 distances (half the memory; the same neighbours).
+    approx: an approximate search, much faster on large inputs: each row searches only the k-means cells nearest to
+    it until they hold a row budget, calibrated on 4,000 sampled rows so that on average a fraction `recall` of their
+    true k nearest is found (the calibration is exact for the sample). Distances are exact and nearest first, ties
+    by index; the result is still the same for any num_threads (not for any cell). The exact search when no budget
+    reaches `recall` or the input is small."""
     from . import _core
 
     X = _checked(X, k)
-    idx, dist, _ = _core.knn(X, int(k), _threads(num_threads), int(cell), bool(compact))
+    idx, dist, _ = _core.knn(X, int(k), _threads(num_threads), int(cell), bool(compact), bool(approx), _recall(recall))
     return idx, dist
 
 
-def knn_counts(X, k, marked, num_threads=None, cell=CELL):
+def knn_counts(X, k, marked, num_threads=None, cell=CELL, approx=False, recall=0.95):
     """For each row of X, how many of its k nearest other rows (as knn() finds them) are marked; marked: bool, one
     per row (Scrublet: the simulated doublets). Returns int32 counts, the same for any num_threads and cell. Faster
-    than counting knn()'s indices: neighbours the bounds already place among the k nearest need no double distance."""
+    than counting knn()'s indices: neighbours the bounds already place among the k nearest need no double distance.
+    approx, recall: as for knn(), the same neighbours as knn(approx=True) counted."""
     from . import _core
 
     X = _checked(X, k)
     marked = np.ascontiguousarray(marked, dtype=bool)
     if marked.shape != (X.shape[0],):
         raise ValueError("marked must hold one value per row of X")
-    counts, _ = _core.knn_counts(X, int(k), marked.view(np.uint8), _threads(num_threads), int(cell))
+    counts, _ = _core.knn_counts(
+        X, int(k), marked.view(np.uint8), _threads(num_threads), int(cell), bool(approx), _recall(recall)
+    )
     return counts
+
+
+def _recall(recall):
+    recall = float(recall)
+    if not 0 < recall <= 1:
+        raise ValueError(f"recall is {recall}, but must be > 0 and <= 1")
+    return recall
 
 
 def _checked(X, k):

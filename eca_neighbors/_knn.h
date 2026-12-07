@@ -12,7 +12,13 @@
  * is a candidate) tightens the threshold.
  *
  * Ported from eca-doublet's knn_count.h (2026-12-06; the search and its bounds unchanged), which counts the simulated
- * doublets among the neighbours; here the last step returns the neighbours and their distances. */
+ * doublets among the neighbours; here the last step returns the neighbours and their distances.
+ *
+ * Approximate search (0.0.3): cells from two-level k-means; a block of rows searches only its cell and the cell's M
+ * nearest cells (by centre), each row those nearest it by its lower bound until they hold R rows, and returns the
+ * exact k nearest among their rows. R is calibrated on sampled rows whose exact neighbours are known: a true
+ * neighbour is found exactly when its cell is searched, so the recall of every R on the sample is known exactly
+ * (en_calibrate). */
 #ifndef ECA_NEIGHBORS_KNN_H
 #define ECA_NEIGHBORS_KNN_H
 
@@ -322,11 +328,60 @@ static int en_cell_sums(const float *x, int m, int d, const int *asg, int C, dou
     return 0;
 }
 
+
+/* k-means of the m rows ids[0..m) of X (ids NULL: the rows 0..m-1) into C <= m centres: C rows of a sample of up to
+ * 32 C rows drawn without replacement (splitmix64 from seed) start Lloyd's algorithm, 4 iterations on the sample, then
+ * every row goes to its nearest centre (asg, m values). cen: C x d; a cell empty in the sample keeps its centre.
+ * Returns -1 when out of memory. */
+static int en_kmeans(const float *X, const int32_t *ids, int m, int d, int C, uint64_t seed, int threads, float *cen,
+                     int *asg) {
+    const int ms = (int64_t)32 * C < m ? 32 * C : m, ngc = (C + EN_W - 1) / EN_W;
+    int ret = -1;
+    int32_t *perm = malloc(sizeof(int32_t) * (m > 0 ? m : 1));
+    int *sasg = malloc(sizeof(int) * (ms > 0 ? ms : 1)), *cnum = calloc(C, sizeof(int));
+    float *smp = en_alloc(sizeof(float) * (size_t)ms * d), *xs = NULL;
+    double *acc = malloc(sizeof(double) * (size_t)C * d);
+    float *CP = en_alloc(sizeof(float) * (size_t)ngc * d * EN_W), *CPN = en_alloc(sizeof(float) * ngc * EN_W);
+    if (!perm || !sasg || !cnum || !smp || !acc || !CP || !CPN) goto done;
+    for (int i = 0; i < m; i++) perm[i] = i;
+    for (int i = 0; i < ms; i++) { /* partial Fisher-Yates: perm[0..ms) a sample without replacement */
+        int j = i + (int)(en_rand(&seed) % (uint64_t)(m - i));
+        int32_t t = perm[i]; perm[i] = perm[j]; perm[j] = t;
+    }
+    for (int i = 0; i < ms; i++)
+        memcpy(smp + (size_t)i * d, X + (size_t)(ids ? ids[perm[i]] : perm[i]) * d, sizeof(float) * d);
+    memcpy(cen, smp, sizeof(float) * (size_t)C * d);
+    for (int it = 0; it < 4 && C > 1; it++) {
+        en_pack(cen, NULL, C, d, CP, CPN, NULL);
+        en_assign(smp, ms, d, CP, CPN, C, sasg, threads);
+        if (en_cell_sums(smp, ms, d, sasg, C, acc, cnum, threads)) goto done;
+        for (int c = 0; c < C; c++)
+            if (cnum[c])
+                for (int t = 0; t < d; t++) cen[(size_t)c * d + t] = (float)(acc[(size_t)c * d + t] / cnum[c]);
+    }
+    if (C > 1) {
+        const float *x = X;
+        if (ids) { /* the rows contiguous, for en_assign */
+            if (!(xs = en_alloc(sizeof(float) * (size_t)m * d))) goto done;
+#pragma omp parallel for schedule(static) num_threads(threads)
+            for (int i = 0; i < m; i++) memcpy(xs + (size_t)i * d, X + (size_t)ids[i] * d, sizeof(float) * d);
+            x = xs;
+        }
+        en_pack(cen, NULL, C, d, CP, CPN, NULL);
+        en_assign(x, m, d, CP, CPN, C, asg, threads);
+    } else
+        memset(asg, 0, sizeof(int) * m);
+    ret = 0;
+done:
+    free(perm); free(sasg); free(cnum); free(smp); free(xs); free(acc); free(CP); free(CPN);
+    return ret;
+}
+
 /* The index of the search: the rows in k-means cells; a cell's rows by rho (distance to its centre) descending,
  * then by row, at sorted positions co[c] .. co[c + 1); packed in groups of 16 from group cg0[c]. */
 typedef struct {
     int n, d, C, ngc;
-    int *co, *cnum, *cg0;
+    int *co, *cnum, *cg0, *rc; /* rc[i]: the cell of row i */
     float *cen, *CP, *CPN;     /* centres, C x d, and packed by en_pack */
     float *P, *PN, *QN;        /* packed rows; QN[p]: the norm of the row at sorted position p */
     int32_t *PI, *qid;         /* qid[p]: the row at sorted position p */
@@ -334,56 +389,67 @@ typedef struct {
 } en_index;
 
 static void en_index_free(en_index *ix) {
-    free(ix->co); free(ix->cnum); free(ix->cg0); free(ix->cen); free(ix->CP); free(ix->CPN);
+    free(ix->co); free(ix->cnum); free(ix->cg0); free(ix->rc); free(ix->cen); free(ix->CP); free(ix->CPN);
     free(ix->P); free(ix->PN); free(ix->QN); free(ix->PI); free(ix->qid); free(ix->rho);
     memset(ix, 0, sizeof(*ix));
 }
 
-/* k-means cells: C = n / cell centres drawn without replacement, Lloyd on a sample of up to 32 C rows, every row to
- * its nearest centre, the centres as the means of their rows, empty cells dropped; then the rows sorted and packed.
- * Returns 0, or -1 when out of memory. */
-static int en_index_build(const float *X, int n, int d, int cell, int threads, en_index *ix) {
+/* k-means cells of about `cell` rows. One level: n / cell centres (en_kmeans over all rows). Two levels: sqrt(n /
+ * cell) top centres over all rows, then each top cluster's rows into (its rows / cell) cells of their own: n x
+ * 2 sqrt(n / cell) distances to centres instead of n x n / cell. Every cell's centre is the mean of its rows, empty
+ * cells dropped; then the rows sorted and packed. Returns 0, or -1 when out of memory. */
+static int en_index_build(const float *X, int n, int d, int cell, int two_level, int threads, en_index *ix) {
     memset(ix, 0, sizeof(*ix));
     ix->n = n;
     ix->d = d;
     int C = n / cell;
     if (C < 1) C = 1;
-    int ms = 32 * C < n ? 32 * C : n;
+    int C1 = two_level ? (int)sqrt((double)C) : 1;
     int ret = -1;
-    int32_t *perm = malloc(sizeof(int32_t) * n);
-    int *asg = malloc(sizeof(int) * n), *cnum = calloc(C, sizeof(int));
-    float *cen = en_alloc(sizeof(float) * (size_t)C * d), *smp = en_alloc(sizeof(float) * (size_t)ms * d);
-    double *acc = malloc(sizeof(double) * (size_t)C * d);
-    int ngc = (C + EN_W - 1) / EN_W;
-    float *CP = en_alloc(sizeof(float) * (size_t)ngc * d * EN_W), *CPN = en_alloc(sizeof(float) * ngc * EN_W);
+    int *asg = malloc(sizeof(int) * n), *cnum = NULL, *map = NULL, *a1 = NULL, *off1 = NULL, *base = NULL;
+    int32_t *ord1 = NULL;
+    float *cen = NULL, *cen1 = NULL, *CP = NULL, *CPN = NULL;
+    double *acc = NULL;
     en_rid *rid = NULL;
     int *co = NULL;
-    if (!perm || !asg || !cnum || !cen || !smp || !acc || !CP || !CPN) goto done;
-    uint64_t seed = 0x5C2B1E7ull;
-    for (int i = 0; i < n; i++) perm[i] = i;
-    for (int i = 0; i < ms; i++) { /* partial Fisher-Yates: perm[0..ms) a sample without replacement */
-        int j = i + (int)(en_rand(&seed) % (uint64_t)(n - i));
-        int32_t t = perm[i]; perm[i] = perm[j]; perm[j] = t;
+    if (!asg) goto done;
+    if (C1 < 2) { /* one level */
+        if (!(cen = en_alloc(sizeof(float) * (size_t)C * d))) goto done;
+        if (en_kmeans(X, NULL, n, d, C, 0x5C2B1E7ull, threads, cen, asg)) goto done;
+    } else {
+        cen1 = en_alloc(sizeof(float) * (size_t)C1 * d);
+        a1 = malloc(sizeof(int) * n);
+        off1 = malloc(sizeof(int) * (C1 + 1));
+        ord1 = malloc(sizeof(int32_t) * n);
+        base = malloc(sizeof(int) * (C1 + 1));
+        if (!cen1 || !a1 || !off1 || !ord1 || !base) goto done;
+        if (en_kmeans(X, NULL, n, d, C1, 0x5C2B1E7ull, threads, cen1, a1)) goto done;
+        if (en_bucket(a1, n, C1, off1, ord1, threads)) goto done;
+        base[0] = 0;
+        for (int t = 0; t < C1; t++) {
+            int m = off1[t + 1] - off1[t], c2 = m / cell;
+            base[t + 1] = base[t] + (m ? (c2 > 1 ? c2 : 1) : 0);
+        }
+        C = base[C1];
+        if (!(cen = en_alloc(sizeof(float) * (size_t)C * d))) goto done;
+        for (int t = 0; t < C1; t++) { /* the top clusters one after the other, each with every thread */
+            int m = off1[t + 1] - off1[t];
+            if (!m) continue;
+            uint64_t s = 0x5C2B1E7ull + (uint64_t)(t + 1);
+            if (en_kmeans(X, ord1 + off1[t], m, d, base[t + 1] - base[t], en_rand(&s), threads, cen + (size_t)base[t] * d,
+                          a1 + off1[t]))
+                goto done;
+#pragma omp parallel for schedule(static) num_threads(threads)
+            for (int i = 0; i < m; i++) asg[ord1[off1[t] + i]] = base[t] + a1[off1[t] + i];
+        }
     }
-    for (int i = 0; i < ms; i++) memcpy(smp + (size_t)i * d, X + (size_t)perm[i] * d, sizeof(float) * d);
-    memcpy(cen, smp, sizeof(float) * (size_t)C * d);
-    for (int it = 0; it < 4 && C > 1; it++) {
-        en_pack(cen, NULL, C, d, CP, CPN, NULL);
-        en_assign(smp, ms, d, CP, CPN, C, asg, threads);
-        if (en_cell_sums(smp, ms, d, asg, C, acc, cnum, threads)) goto done;
-        for (int c = 0; c < C; c++)
-            if (cnum[c])
-                for (int t = 0; t < d; t++) cen[(size_t)c * d + t] = (float)(acc[(size_t)c * d + t] / cnum[c]);
-    }
-    if (C > 1) {
-        en_pack(cen, NULL, C, d, CP, CPN, NULL);
-        en_assign(X, n, d, CP, CPN, C, asg, threads);
-    } else
-        memset(asg, 0, sizeof(int) * n);
+    cnum = calloc(C, sizeof(int));
+    acc = malloc(sizeof(double) * (size_t)C * d);
+    map = malloc(sizeof(int) * C);
+    if (!cnum || !acc || !map) goto done;
     if (en_cell_sums(X, n, d, asg, C, acc, cnum, threads)) goto done;
     { /* drop empty cells */
         int c2 = 0;
-        int *map = perm; /* reuse as scratch: old cell -> new */
         for (int c = 0; c < C; c++) {
             map[c] = cnum[c] ? c2 : -1;
             if (cnum[c]) {
@@ -395,7 +461,10 @@ static int en_index_build(const float *X, int n, int d, int cell, int threads, e
         for (int i = 0; i < n; i++) asg[i] = map[asg[i]];
         C = c2;
     }
-    ngc = (C + EN_W - 1) / EN_W;
+    const int ngc = (C + EN_W - 1) / EN_W;
+    CP = en_alloc(sizeof(float) * (size_t)ngc * d * EN_W);
+    CPN = en_alloc(sizeof(float) * ngc * EN_W);
+    if (!CP || !CPN) goto done;
     en_pack(cen, NULL, C, d, CP, CPN, NULL);
     /* rows sorted by cell (in row order), then within a cell by rho descending */
     co = ix->co = malloc(sizeof(int) * (C + 1));
@@ -434,133 +503,187 @@ static int en_index_build(const float *X, int n, int d, int cell, int threads, e
     ix->C = C;
     ix->ngc = ngc;
     ix->cnum = cnum;
+    ix->rc = asg;
     ix->cen = cen;
     ix->CP = CP;
     ix->CPN = CPN;
-    cnum = NULL; cen = NULL; CP = NULL; CPN = NULL;
+    cnum = NULL; asg = NULL; cen = NULL; CP = NULL; CPN = NULL;
     ret = 0;
 done:
-    free(perm); free(asg); free(cnum); free(cen); free(smp); free(acc); free(CP); free(CPN); free(rid);
+    free(asg); free(cnum); free(map); free(a1); free(off1); free(base); free(ord1); free(cen); free(cen1); free(CP);
+    free(CPN); free(acc); free(rid);
     if (ret) en_index_free(ix);
     return ret;
 }
 
-/* Returns 0, or -1 when out of memory. Output, n x k (input order): each row's k nearest other rows nearest first
- * and their distances, into idx/dist (int64, double) or idx32/dist32 (int32, float); or, with neither, counts: n
- * int32, how many of each row's k nearest other rows are marked (marked: n bytes, 0 or 1), the candidates certainly
- * among the k nearest counted without their double distance. stats (optional, EN_NSTATS int64): candidate pairs
- * computed (x16 lanes, padding included), candidates kept, threshold selections, k-means cells, pairs a prefix per
- * row would compute, then nanoseconds: setup (k-means, packing; wall), and summed over threads: bounds, search,
- * final selection. cell: target rows per k-means cell. */
-#define EN_NSTATS 9
-static int en_knn(const float *X, int n, int d, int k, int threads, int cell, int64_t *idx, double *dist,
-                  int32_t *idx32, float *dist32, const uint8_t *marked, int32_t *counts, int64_t *stats) {
-    if (threads < 1) threads = 1;
-    if (cell < 16) cell = 16;
-    en_lut_init();
-    const double mc = (4.0 * d + 8.0) * ldexp(1.0, -24); /* float32 error of a distance <= mc (|x|^2 + |y|^2) */
-    const int out = idx || idx32;
-    int ret = -1;
-    double t_setup = en_now();
-    en_index ix;
-    int *blk = NULL;
-    if (en_index_build(X, n, d, cell, threads, &ix)) return -1;
-    const int C = ix.C, ngc = ix.ngc, *co = ix.co, *cnum = ix.cnum, *cg0 = ix.cg0;
-    const float *CP = ix.CP, *CPN = ix.CPN, *P = ix.P, *PN = ix.PN, *QN = ix.QN;
-    const int32_t *PI = ix.PI, *qid = ix.qid;
-    const double *rho = ix.rho;
-    /* blocks: up to 256 consecutive rows of one cell */
-    int nblk = 0;
-    for (int c = 0; c < C; c++) nblk += (cnum[c] + 255) / 256;
-    blk = malloc(sizeof(int) * 3 * nblk);
-    if (!blk) goto done;
-    {
-        int b = 0;
-        for (int c = 0; c < C; c++) {
-            int parts = (cnum[c] + 255) / 256;
-            for (int j = 0; j < parts; j++) {
-                blk[3 * b] = co[c] + (int)((int64_t)cnum[c] * j / parts);
-                blk[3 * b + 1] = co[c] + (int)((int64_t)cnum[c] * (j + 1) / parts);
-                blk[3 * b + 2] = c;
-                b++;
+/* lower bounds of |q - c| for nr query rows q (sorted positions pos(a + r), pos(e) = bp ? bp[e] : e) and the centres
+ * packed in ngb groups (CPu, CPNu), from float32 distances: en_down(sqrt(max(w - mc (|q|^2 + |c|^2), 0))), four lanes
+ * at a time (the same values as the scalar expression), into L[r * Lw + centre]; the padding lanes are written too. */
+static void en_bounds(const en_index *ix, const float *X, const int32_t *bp, int a, int nr, const float *CPu,
+                      const float *CPNu, int ngb, double mc, float *L, int Lw) {
+    const int d = ix->d;
+    for (int t0 = 0; t0 < nr; t0 += EN_R) {
+        const float *q[EN_R];
+        float nq[EN_R];
+        for (int r = 0; r < EN_R; r++) {
+            int ok = t0 + r < nr, p = ok ? (bp ? bp[a + t0 + r] : a + t0 + r) : 0;
+            q[r] = ok ? X + (size_t)ix->qid[p] * d : en_zero_row;
+            nq[r] = ok ? ix->QN[p] : 0;
+        }
+        for (int g = 0; g < ngb; g++) {
+            __m256 o[2 * EN_R];
+            float w[2 * EN_R * 8];
+            en_dist(q, nq, CPu + (size_t)g * d * EN_W, CPNu + g * EN_W, d, o);
+            for (int j = 0; j < 2 * EN_R; j++) _mm256_storeu_ps(w + 8 * j, o[j]);
+            for (int r = 0; r < EN_R && t0 + r < nr; r++) {
+                const __m256d nqr = _mm256_set1_pd((double)nq[r]), mcv = _mm256_set1_pd(mc);
+                float *Lr = L + (size_t)(t0 + r) * Lw + g * EN_W;
+                for (int h = 0; h < EN_W; h += 4) {
+                    __m256d cn = _mm256_cvtps_pd(_mm_loadu_ps(CPNu + g * EN_W + h));
+                    __m256d lo = _mm256_sub_pd(_mm256_cvtps_pd(_mm_loadu_ps(w + r * EN_W + h)),
+                                               _mm256_mul_pd(mcv, _mm256_add_pd(nqr, cn)));
+                    __m256d s = _mm256_sqrt_pd(_mm256_max_pd(lo, _mm256_setzero_pd()));
+                    __m128 f = _mm256_cvtpd_ps(s);
+                    __m256 gt = _mm256_castpd_ps(_mm256_cmp_pd(_mm256_cvtps_pd(f), s, _CMP_GT_OQ));
+                    __m128 m = _mm_shuffle_ps(_mm256_castps256_ps128(gt), _mm256_extractf128_ps(gt, 1), 0x88);
+                    /* rounded above: the float below (f > 0 there, so one less in its bits) */
+                    _mm_storeu_ps(Lr + h, _mm_castsi128_ps(_mm_add_epi32(_mm_castps_si128(f), _mm_castps_si128(m))));
+                }
             }
         }
     }
+}
+
+/* the candidate cells of a block of cell c: c and its M neighbour cells (nbr, M per cell), their centres packed */
+static void en_cands(const en_index *ix, int c, const int32_t *nbr, int M, int32_t *cl, float *cb, float *CPb,
+                     float *CPNb) {
+    const int d = ix->d;
+    cl[0] = c;
+    memcpy(cl + 1, nbr + (size_t)c * M, sizeof(int32_t) * M);
+    for (int j = 0; j <= M; j++) memcpy(cb + (size_t)j * d, ix->cen + (size_t)cl[j] * d, sizeof(float) * d);
+    en_pack(cb, NULL, M + 1, d, CPb, CPNb, NULL);
+}
+
+/* Blocks of the m entries pos(0..m) (sorted positions, so grouped by cell): each run of one cell in parts of at most
+ * 256 entries, blk[3 b .. 3 b + 2] = first entry, end, cell. Returns the number of blocks, -1 when out of memory. */
+static int en_blocks(const en_index *ix, const int32_t *bp, int m, int **blkp, int *maxnr) {
+    int nblk = 0, mx = 1;
+    for (int pass = 0; pass < 2; pass++) {
+        int b = 0;
+        for (int s = 0; s < m;) {
+            int c = ix->rc[ix->qid[bp ? bp[s] : s]], t = s + 1;
+            while (t < m && ix->rc[ix->qid[bp ? bp[t] : t]] == c) t++;
+            int parts = (t - s + 255) / 256;
+            for (int j = 0; j < parts; j++, b++)
+                if (pass) {
+                    (*blkp)[3 * b] = s + (int)((int64_t)(t - s) * j / parts);
+                    (*blkp)[3 * b + 1] = s + (int)((int64_t)(t - s) * (j + 1) / parts);
+                    (*blkp)[3 * b + 2] = c;
+                    if ((*blkp)[3 * b + 1] - (*blkp)[3 * b] > mx) mx = (*blkp)[3 * b + 1] - (*blkp)[3 * b];
+                }
+            s = t;
+        }
+        if (!pass && !(*blkp = malloc(sizeof(int) * 3 * (b > 0 ? b : 1)))) return -1;
+        nblk = b;
+    }
+    *maxnr = mx;
+    return nblk;
+}
+
+/* search statistics, EN_NSTATS int64: candidate pairs computed (x16 lanes, padding included), candidates kept,
+ * threshold selections, k-means cells, pairs a prefix per row would compute, then nanoseconds: setup (k-means,
+ * packing, neighbour cells; wall), summed over threads: bounds, search, final selection; then the row budget R (0:
+ * exact search), the recall the calibration predicts for it (x 1e6), calibration (wall ns) */
+#define EN_NSTATS 12
+
+/* The search of the entries in blocks (en_blocks; bp NULL: every sorted position) for their k nearest other rows.
+ * nbr NULL: exact, every cell searched as the bounds require. nbr (M neighbour cells per cell): approximate, each row
+ * searches the cells of its block's candidates (en_cands) nearest first by its lower bound (ties to the lower cell)
+ * until they hold R rows, and finds the exact k nearest among their rows (every row of a searched cell the bounds
+ * cannot rule out is a candidate). Output row of entry e: orow ? orow[e] : the row itself (see en_knn). Returns 0,
+ * or -1 when out of memory or a row had fewer than k candidates. */
+static int en_search(const en_index *ix, const float *X, int k, int threads, int nblk, const int *blk, int maxnr,
+                     const int32_t *bp, const int32_t *nbr, int M, int64_t R, const int32_t *orow, int64_t *idx,
+                     double *dist, int32_t *idx32, float *dist32, const uint8_t *marked, int32_t *counts,
+                     int64_t *st) {
+    const int d = ix->d, C = ix->C, *co = ix->co, *cnum = ix->cnum, *cg0 = ix->cg0;
+    const float *P = ix->P, *PN = ix->PN, *QN = ix->QN;
+    const int32_t *PI = ix->PI, *qid = ix->qid;
+    const double *rho = ix->rho;
+    const double mc = (4.0 * d + 8.0) * ldexp(1.0, -24); /* float32 error of a distance <= mc (|x|^2 + |y|^2) */
+    const float mcf = (float)mc;
+    const int out = idx || idx32;
+    const int nc = nbr ? M + 1 : C, ngb = (nc + EN_W - 1) / EN_W, Lw = ngb * EN_W;
     const int B = ((2 * (k + 1) + 64) + 15) / 16 * 16, cap = B + 2 * EN_W; /* buffer: tighten past B */
     int maxg = 1; /* groups of 16 rows in the largest cell */
     for (int c = 0; c < C; c++)
         if ((cnum[c] + EN_W - 1) / EN_W > maxg) maxg = (cnum[c] + EN_W - 1) / EN_W;
-    const float mcf = (float)mc;
     int64_t s_pairs = 0, s_kept = 0, s_sel = 0, fail = 0, s_need = 0;
     double t_b = 0, t_m = 0, t_f = 0;
-    t_setup = en_now() - t_setup;
 #pragma omp parallel num_threads(threads) reduction(+ : s_pairs, s_kept, s_sel, fail, s_need, t_b, t_m, t_f)
     {
-        /* per point of a block: its candidates' distance bounds (float32 distance -+ its error bound) and ids, and
+        /* per row of a block: its candidates' distance bounds (float32 distance -+ its error bound) and ids, and
          * tau, an upper bound of its (k+1)-th distance with itself counted (FLT_MAX: none yet) */
-        float *bu = en_alloc(sizeof(float) * 256 * cap), *bl = en_alloc(sizeof(float) * 256 * cap);
-        float *scr = en_alloc(sizeof(float) * cap), *tau = malloc(sizeof(float) * 256);
-        int32_t *bi = en_alloc(sizeof(int32_t) * 256 * cap);
-        int *cnt = malloc(sizeof(int) * 256);
-        float *L = en_alloc(sizeof(float) * 256 * (size_t)ngc * EN_W);
-        en_key *ord = malloc(sizeof(en_key) * C);
+        float *bu = en_alloc(sizeof(float) * maxnr * cap), *bl = en_alloc(sizeof(float) * maxnr * cap);
+        float *scr = en_alloc(sizeof(float) * cap), *tau = malloc(sizeof(float) * maxnr);
+        int32_t *bi = en_alloc(sizeof(int32_t) * maxnr * cap);
+        int *cnt = malloc(sizeof(int) * maxnr);
+        float *L = en_alloc(sizeof(float) * maxnr * (size_t)Lw);
+        en_key *ord = malloc(sizeof(en_key) * nc);
         en_did *band = malloc(sizeof(en_did) * cap);
-        int *nrow = malloc(sizeof(int) * 256), *nkey = malloc(sizeof(int) * 256), *srow = malloc(sizeof(int) * 256);
+        int *nrow = malloc(sizeof(int) * maxnr), *nkey = malloc(sizeof(int) * maxnr), *srow = malloc(sizeof(int) * maxnr);
         int *hist = malloc(sizeof(int) * (maxg + 1));
-        if (!bu || !bl || !scr || !tau || !bi || !cnt || !L || !ord || !band || !nrow || !nkey || !srow || !hist) fail++;
+        int32_t *cl = nbr ? malloc(sizeof(int32_t) * nc) : NULL;
+        float *cb = nbr ? en_alloc(sizeof(float) * (size_t)nc * d) : NULL;
+        float *CPb = nbr ? en_alloc(sizeof(float) * (size_t)ngb * d * EN_W) : NULL;
+        float *CPNb = nbr ? en_alloc(sizeof(float) * ngb * EN_W) : NULL;
+        uint8_t *need = nbr ? malloc((size_t)maxnr * nc) : NULL;
+        if (!bu || !bl || !scr || !tau || !bi || !cnt || !L || !ord || !band || !nrow || !nkey || !srow || !hist ||
+            (nbr && (!cl || !cb || !CPb || !CPNb || !need)))
+            fail++;
 #pragma omp for schedule(dynamic, 1)
         for (int bb = 0; bb < nblk; bb++) {
             if (fail) continue;
             double t0w = en_now();
-            const int p0 = blk[3 * bb], p1 = blk[3 * bb + 1], nr = p1 - p0;
-            /* lower bounds of |q - c_b| from float32 distances to the centres */
-            for (int t0 = 0; t0 < nr; t0 += EN_R) {
-                const float *q[EN_R];
-                float nq[EN_R];
-                for (int r = 0; r < EN_R; r++) {
-                    int ok = t0 + r < nr;
-                    q[r] = ok ? X + (size_t)qid[p0 + t0 + r] * d : en_zero_row;
-                    nq[r] = ok ? QN[p0 + t0 + r] : 0;
-                }
-                for (int g = 0; g < ngc; g++) {
-                    __m256 o[2 * EN_R];
-                    float w[2 * EN_R * 8];
-                    en_dist(q, nq, CP + (size_t)g * d * EN_W, CPN + g * EN_W, d, o);
-                    for (int j = 0; j < 2 * EN_R; j++) _mm256_storeu_ps(w + 8 * j, o[j]);
-                    /* en_down(sqrt(max(w - mc (|q|^2 + |c|^2), 0))) four lanes at a time, the same values as the
-                     * scalar expression; the padding lanes past C are written and never read */
-                    for (int r = 0; r < EN_R && t0 + r < nr; r++) {
-                        const __m256d nqr = _mm256_set1_pd((double)nq[r]), mcv = _mm256_set1_pd(mc);
-                        float *Lr = L + (size_t)(t0 + r) * ngc * EN_W + g * EN_W;
-                        for (int h = 0; h < EN_W; h += 4) {
-                            __m256d cn = _mm256_cvtps_pd(_mm_loadu_ps(CPN + g * EN_W + h));
-                            __m256d lo = _mm256_sub_pd(_mm256_cvtps_pd(_mm_loadu_ps(w + r * EN_W + h)),
-                                                       _mm256_mul_pd(mcv, _mm256_add_pd(nqr, cn)));
-                            __m256d s = _mm256_sqrt_pd(_mm256_max_pd(lo, _mm256_setzero_pd()));
-                            __m128 f = _mm256_cvtpd_ps(s);
-                            __m256 gt = _mm256_castpd_ps(_mm256_cmp_pd(_mm256_cvtps_pd(f), s, _CMP_GT_OQ));
-                            __m128 m = _mm_shuffle_ps(_mm256_castps256_ps128(gt), _mm256_extractf128_ps(gt, 1), 0x88);
-                            /* rounded above: the float below (f > 0 there, so one less in its bits) */
-                            _mm_storeu_ps(Lr + h, _mm_castsi128_ps(_mm_add_epi32(_mm_castps_si128(f), _mm_castps_si128(m))));
-                        }
+            const int a = blk[3 * bb], nr = blk[3 * bb + 1] - a;
+#define EN_POS(e) (bp ? bp[e] : (e))
+            const float *CPu = ix->CP, *CPNu = ix->CPN;
+            if (nbr) {
+                en_cands(ix, blk[3 * bb + 2], nbr, M, cl, cb, CPb, CPNb);
+                CPu = CPb;
+                CPNu = CPNb;
+            }
+            en_bounds(ix, X, bp, a, nr, CPu, CPNu, ngb, mc, L, Lw);
+            if (nbr) /* each row's cells: nearest first by (bound, cell) until they hold R rows */
+                for (int r = 0; r < nr; r++) {
+                    uint8_t *nd = need + (size_t)r * nc;
+                    const float *Lr = L + (size_t)r * Lw;
+                    memset(nd, 0, nc);
+                    for (int64_t cum = 0; cum < R;) {
+                        int best = -1;
+                        for (int j = 0; j < nc; j++)
+                            if (!nd[j] && (best < 0 || Lr[j] < Lr[best] || (Lr[j] == Lr[best] && cl[j] < cl[best])))
+                                best = j;
+                        if (best < 0) break;
+                        nd[best] = 1;
+                        cum += cnum[cl[best]];
                     }
                 }
-            }
-            for (int c = 0; c < C; c++) {
-                ord[c].key = 0;
-                ord[c].c = c;
+            for (int j = 0; j < nc; j++) {
+                ord[j].key = 0;
+                ord[j].c = j;
             }
             for (int r = 0; r < nr; r++) /* row by row: each sum in the same order, read along L's rows */
-                for (int c = 0; c < C; c++) ord[c].key += L[(size_t)r * ngc * EN_W + c];
-            qsort(ord, C, sizeof(en_key), en_cmp_key);
+                for (int j = 0; j < nc; j++) ord[j].key += L[(size_t)r * Lw + j];
+            qsort(ord, nc, sizeof(en_key), en_cmp_key);
             for (int r = 0; r < nr; r++) {
                 cnt[r] = 0;
                 tau[r] = FLT_MAX;
             }
             double t1w = en_now();
             t_b += t1w - t0w;
-            for (int oi = 0; oi < C; oi++) {
-                const int b = ord[oi].c, nb = cnum[b];
+            for (int oi = 0; oi < nc; oi++) {
+                const int j = ord[oi].c, b = nbr ? cl[j] : j, nb = cnum[b];
                 const double *rb = rho + co[b];
                 /* each row's prefix of b in groups of 16 rows: those with rho >= |q - c_b| - r (all of b while the
                  * row has no tau yet); a cell entirely beyond r needs no search. The rows that need any, by groups
@@ -568,9 +691,11 @@ static int en_knn(const float *X, int n, int d, int k, int threads, int cell, in
                 int nn = 0, top = 0;
                 for (int i = 0; i < nr; i++) {
                     int lo = nb;
-                    if (tau[i] != FLT_MAX) {
+                    if (nbr && !need[(size_t)i * nc + j])
+                        lo = 0;
+                    else if (tau[i] != FLT_MAX) {
                         /* a row x of b with |q - c_b| - rho_x > sqrt(tau) is farther than tau: skipped */
-                        double bound = (double)L[(size_t)i * ngc * EN_W + b] - sqrt((double)tau[i]) * (1 + 1e-6);
+                        double bound = (double)L[(size_t)i * Lw + j] - sqrt((double)tau[i]) * (1 + 1e-6);
                         int hi = nb;
                         lo = 0;
                         if (bound <= rb[0])
@@ -590,9 +715,9 @@ static int en_knn(const float *X, int n, int d, int k, int threads, int cell, in
                 }
                 if (!nn) continue;
                 memset(hist, 0, sizeof(int) * (top + 1));
-                for (int j = 0; j < nn; j++) hist[nkey[j]]++;
+                for (int u = 0; u < nn; u++) hist[nkey[u]]++;
                 for (int g = top, pos = 0; g >= 1; g--) { int c = hist[g]; hist[g] = pos; pos += c; }
-                for (int j = 0; j < nn; j++) srow[hist[nkey[j]]++] = j;
+                for (int u = 0; u < nn; u++) srow[hist[nkey[u]]++] = u;
                 for (int t0 = 0; t0 < nn; t0 += EN_R) {
                     const float *q[EN_R];
                     float nq[EN_R], th[EN_R];
@@ -600,20 +725,20 @@ static int en_knn(const float *X, int n, int d, int k, int threads, int cell, in
                     for (int r = 0; r < EN_R; r++) {
                         int ok = t0 + r < nn;
                         rows[r] = ok ? nrow[srow[t0 + r]] : -1;
-                        q[r] = ok ? X + (size_t)qid[p0 + rows[r]] * d : en_zero_row;
-                        nq[r] = ok ? QN[p0 + rows[r]] : 0;
+                        q[r] = ok ? X + (size_t)qid[EN_POS(a + rows[r])] * d : en_zero_row;
+                        nq[r] = ok ? QN[EN_POS(a + rows[r])] : 0;
                         th[r] = ok ? tau[rows[r]] : -FLT_MAX;
                     }
                     const int g1 = cg0[b] + nkey[srow[t0]];
                     s_pairs += (int64_t)(g1 - cg0[b]) * EN_R * EN_W;
                     const __m256 two = _mm256_set1_ps(2.0f), mv = _mm256_set1_ps(mcf);
                     for (int g = cg0[b]; g < g1; g++) {
-                        __m256 a[2 * EN_R];
-                        en_dots(q, P + (size_t)g * d * EN_W, d, a);
+                        __m256 av[2 * EN_R];
+                        en_dots(q, P + (size_t)g * d * EN_W, d, av);
                         const __m256 n0 = _mm256_load_ps(PN + (size_t)g * EN_W), n1 = _mm256_load_ps(PN + (size_t)g * EN_W + 8);
                         for (int r = 0; r < EN_R; r++) {
                             __m256 nqv = _mm256_set1_ps(nq[r]), s0 = _mm256_add_ps(n0, nqv), s1 = _mm256_add_ps(n1, nqv);
-                            __m256 d0 = _mm256_fnmadd_ps(two, a[2 * r], s0), d1 = _mm256_fnmadd_ps(two, a[2 * r + 1], s1);
+                            __m256 d0 = _mm256_fnmadd_ps(two, av[2 * r], s0), d1 = _mm256_fnmadd_ps(two, av[2 * r + 1], s1);
                             __m256 l0 = _mm256_fnmadd_ps(mv, s0, d0), l1 = _mm256_fnmadd_ps(mv, s1, d1);
                             __m256 tv = _mm256_set1_ps(th[r]);
                             int m0 = _mm256_movemask_ps(_mm256_cmp_ps(l0, tv, _CMP_LE_OQ));
@@ -632,7 +757,8 @@ static int en_knn(const float *X, int n, int d, int k, int threads, int cell, in
                                                  bli, bii, cnt[i]);
                             s_kept += __builtin_popcount(m0) + __builtin_popcount(m1);
                             if (cnt[i] > B) {
-                                th[r] = tau[i] = en_tighten(bui, bli, bii, cnt + i, k, scr, B, X, X + (size_t)qid[p0 + i] * d, d, band);
+                                th[r] = tau[i] = en_tighten(bui, bli, bii, cnt + i, k, scr, B, X,
+                                                            X + (size_t)qid[EN_POS(a + i)] * d, d, band);
                                 s_sel++;
                             }
                         }
@@ -640,8 +766,8 @@ static int en_knn(const float *X, int n, int d, int k, int threads, int cell, in
                 }
                 for (int i = 0; i < nr; i++) /* a first tau as soon as there are k + 1 candidates */
                     if (tau[i] == FLT_MAX && cnt[i] > k) {
-                        tau[i] = en_tighten(bu + (size_t)i * cap, bl + (size_t)i * cap, bi + (size_t)i * cap, cnt + i, k, scr, B, X,
-                                         X + (size_t)qid[p0 + i] * d, d, band);
+                        tau[i] = en_tighten(bu + (size_t)i * cap, bl + (size_t)i * cap, bi + (size_t)i * cap, cnt + i, k,
+                                            scr, B, X, X + (size_t)qid[EN_POS(a + i)] * d, d, band);
                         s_sel++;
                     }
             }
@@ -651,7 +777,7 @@ static int en_knn(const float *X, int n, int d, int k, int threads, int cell, in
              * smallest upper bound; when only counted, those whose upper bound is below the k-th smallest lower
              * bound are certainly among them */
             for (int i = 0; i < nr; i++) {
-                const int self = qid[p0 + i];
+                const int self = qid[EN_POS(a + i)], o = orow ? orow[a + i] : self;
                 float *bui = bu + (size_t)i * cap, *bli = bl + (size_t)i * cap;
                 int32_t *bii = bi + (size_t)i * cap;
                 int c = cnt[i];
@@ -681,29 +807,184 @@ static int en_knn(const float *X, int n, int d, int k, int threads, int cell, in
                 qsort(band, nbd, sizeof(en_did), en_cmp_did);
                 for (int e = 0; e < k - na; e++) {
                     if (idx) {
-                        idx[(size_t)self * k + e] = band[e].id;
-                        dist[(size_t)self * k + e] = sqrt(band[e].d);
+                        idx[(size_t)o * k + e] = band[e].id;
+                        dist[(size_t)o * k + e] = sqrt(band[e].d);
                     } else if (idx32) {
-                        idx32[(size_t)self * k + e] = band[e].id;
-                        dist32[(size_t)self * k + e] = (float)sqrt(band[e].d);
+                        idx32[(size_t)o * k + e] = band[e].id;
+                        dist32[(size_t)o * k + e] = (float)sqrt(band[e].d);
                     } else
                         nm += marked[band[e].id];
                 }
-                if (!out) counts[self] = nm;
+                if (!out) counts[o] = nm;
             }
+#undef EN_POS
             t_f += en_now() - t2w;
         }
-        free(bu); free(bl); free(scr); free(tau); free(bi); free(cnt); free(L); free(ord); free(band); free(nrow); free(nkey); free(srow); free(hist);
+        free(bu); free(bl); free(scr); free(tau); free(bi); free(cnt); free(L); free(ord); free(band); free(nrow);
+        free(nkey); free(srow); free(hist); free(cl); free(cb); free(CPb); free(CPNb); free(need);
     }
-    if (stats) {
-        int64_t st[EN_NSTATS] = {s_pairs, s_kept, s_sel, C, s_need, (int64_t)(t_setup * 1e9), (int64_t)(t_b * 1e9),
-                                 (int64_t)(t_m * 1e9), (int64_t)(t_f * 1e9)};
-        memcpy(stats, st, sizeof(st));
+    st[0] += s_pairs; st[1] += s_kept; st[2] += s_sel; st[4] += s_need;
+    st[6] += (int64_t)(t_b * 1e9); st[7] += (int64_t)(t_m * 1e9); st[8] += (int64_t)(t_f * 1e9);
+    return fail ? -1 : 0;
+}
+
+static int en_cmp_i64(const void *a, const void *b) {
+    int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
+    return (x > y) - (x < y);
+}
+
+#define EN_CALIB 4000 /* rows sampled to calibrate the approximate search */
+
+/* The row budget of the approximate search: the smallest R whose recall (true neighbours found / k, averaged) on
+ * EN_CALIB rows is at least `recall`. The rows: one drawn in each of EN_CALIB equal ranges of sorted positions (by
+ * cell, so cells in proportion to their rows; splitmix64, fixed seed); their exact neighbours from the exact search.
+ * Inside a searched cell no true neighbour is lost (the bounds only drop rows farther than the k-th nearest found),
+ * so a true neighbour is found exactly when its cell is searched: when the rows of the cells before it in the row's
+ * order (en_search) are fewer than R. R is the smallest budget at which enough of those counts fall below it, and
+ * the predicted recall is exact for the sample. Returns 0, 1 when no budget reaches `recall` (true neighbours outside
+ * the candidate cells), -1 when out of memory. */
+static int en_calibrate(const en_index *ix, const float *X, int k, int threads, const int32_t *nbr, int M,
+                        double recall, int64_t *Rout, double *pred) {
+    const int n = ix->n, d = ix->d, S = n < EN_CALIB ? n : EN_CALIB, nc = M + 1, ngb = (nc + EN_W - 1) / EN_W;
+    const double mc = (4.0 * d + 8.0) * ldexp(1.0, -24);
+    int ret = -1, nblk, maxnr;
+    int32_t *sp = malloc(sizeof(int32_t) * S), *orow = malloc(sizeof(int32_t) * S);
+    int32_t *ti = malloc(sizeof(int32_t) * (size_t)S * k);
+    float *td = malloc(sizeof(float) * (size_t)S * k);
+    int64_t *v = malloc(sizeof(int64_t) * (size_t)S * k), st[EN_NSTATS] = {0};
+    int *blk = NULL;
+    if (!sp || !orow || !ti || !td || !v) goto done;
+    {
+        uint64_t s = 0xCA11B8A7Eull;
+        for (int j = 0; j < S; j++) {
+            int64_t lo = (int64_t)n * j / S, hi = (int64_t)n * (j + 1) / S;
+            sp[j] = (int32_t)(lo + (int64_t)(en_rand(&s) % (uint64_t)(hi - lo)));
+            orow[j] = j;
+        }
     }
-    ret = fail ? -1 : 0;
+    if ((nblk = en_blocks(ix, sp, S, &blk, &maxnr)) < 0) goto done;
+    if (en_search(ix, X, k, threads, nblk, blk, maxnr, sp, NULL, 0, 0, orow, NULL, NULL, ti, td, NULL, NULL, st)) goto done;
+    int fail = 0;
+#pragma omp parallel num_threads(threads) reduction(+ : fail)
+    {
+        int32_t *cl = malloc(sizeof(int32_t) * nc);
+        float *cb = en_alloc(sizeof(float) * (size_t)nc * d), *CPb = en_alloc(sizeof(float) * (size_t)ngb * d * EN_W);
+        float *CPNb = en_alloc(sizeof(float) * ngb * EN_W), *L = en_alloc(sizeof(float) * (size_t)maxnr * ngb * EN_W);
+        en_key *o = malloc(sizeof(en_key) * nc);
+        int64_t *cum = malloc(sizeof(int64_t) * nc);
+        if (!cl || !cb || !CPb || !CPNb || !L || !o || !cum) fail++;
+#pragma omp for schedule(dynamic, 1)
+        for (int bb = 0; bb < nblk; bb++) {
+            if (fail) continue;
+            const int a = blk[3 * bb], nr = blk[3 * bb + 1] - a;
+            en_cands(ix, blk[3 * bb + 2], nbr, M, cl, cb, CPb, CPNb);
+            en_bounds(ix, X, sp, a, nr, CPb, CPNb, ngb, mc, L, ngb * EN_W);
+            for (int r = 0; r < nr; r++) {
+                for (int j = 0; j < nc; j++) { /* en_search's order: by bound, ties to the lower cell */
+                    o[j].key = L[(size_t)r * ngb * EN_W + j];
+                    o[j].c = cl[j];
+                }
+                qsort(o, nc, sizeof(en_key), en_cmp_key);
+                int64_t before = 0;
+                for (int j = 0; j < nc; j++) { /* cum[j]: rows of the cells before cl[j] */
+                    int u = 0;
+                    while (cl[u] != o[j].c) u++;
+                    cum[u] = before;
+                    before += ix->cnum[o[j].c];
+                }
+                for (int e = 0; e < k; e++) {
+                    int c = ix->rc[ti[(size_t)(a + r) * k + e]], u = 0;
+                    while (u < nc && cl[u] != c) u++;
+                    v[(size_t)(a + r) * k + e] = u < nc ? cum[u] : INT64_MAX;
+                }
+            }
+        }
+        free(cl); free(cb); free(CPb); free(CPNb); free(L); free(o); free(cum);
+    }
+    if (fail) goto done;
+    {
+        const int64_t tot = (int64_t)S * k;
+        qsort(v, tot, sizeof(int64_t), en_cmp_i64);
+        int64_t want = (int64_t)ceil(recall * (double)tot - 1e-9);
+        if (want < 1) want = 1;
+        if (want > tot) want = tot;
+        if (v[want - 1] == INT64_MAX) { ret = 1; goto done; }
+        int64_t R = v[want - 1] + 1, got = 0;
+        if (R < k + 1) R = k + 1;
+        while (got < tot && v[got] < R) got++;
+        *Rout = R;
+        *pred = (double)got / (double)tot;
+    }
+    ret = 0;
 done:
+    free(sp); free(orow); free(ti); free(td); free(v); free(blk);
+    return ret;
+}
+
+static int en_knn(const float *X, int n, int d, int k, int threads, int cell, int approx, double recall,
+                  int64_t budget, int M, int64_t *idx, double *dist, int32_t *idx32, float *dist32,
+                  const uint8_t *marked, int32_t *counts, int64_t *stats);
+
+/* each cell's M nearest other cells by their centres (the exact search), C x M; NULL when out of memory */
+static int32_t *en_cell_nbrs(const en_index *ix, int M, int threads) {
+    int32_t *nbr = malloc(sizeof(int32_t) * (size_t)ix->C * M);
+    float *dd = malloc(sizeof(float) * (size_t)ix->C * M);
+    if (!nbr || !dd || en_knn(ix->cen, ix->C, ix->d, M, threads, 512, 0, 0, 0, 0, NULL, NULL, nbr, dd, NULL, NULL, NULL)) {
+        free(nbr);
+        nbr = NULL;
+    }
+    free(dd);
+    return nbr;
+}
+
+/* Returns 0, or -1 when out of memory. Output, n x k (input order): each row's k nearest other rows nearest first
+ * and their distances, into idx/dist (int64, double) or idx32/dist32 (int32, float); or, with neither, counts: n
+ * int32, how many of each row's k nearest other rows are marked (marked: n bytes, 0 or 1), the candidates certainly
+ * among the k nearest counted without their double distance. stats: NULL or EN_NSTATS int64 (above). cell: target
+ * rows per k-means cell. approx: the approximate search (en_search) over each cell's M nearest cells with a row
+ * budget R: `budget` when > 0, else calibrated to `recall` (en_calibrate); the exact search when no budget reaches it
+ * or the budget is n or more. Every result is the same for any number of threads. */
+static int en_knn(const float *X, int n, int d, int k, int threads, int cell, int approx, double recall,
+                  int64_t budget, int M, int64_t *idx, double *dist, int32_t *idx32, float *dist32,
+                  const uint8_t *marked, int32_t *counts, int64_t *stats) {
+    if (threads < 1) threads = 1;
+    if (cell < 16) cell = 16;
+    en_lut_init();
+    int ret = -1, nblk, maxnr;
+    int64_t st[EN_NSTATS] = {0};
+    double t0 = en_now();
+    en_index ix;
+    int *blk = NULL;
+    int32_t *nbr = NULL;
+    int64_t R = 0;
+    if (en_index_build(X, n, d, cell, approx, threads, &ix)) return -1;
+    st[3] = ix.C;
+    if (approx && M > ix.C - 1) M = ix.C - 1;
+    if (approx && M >= 1) {
+        if (!(nbr = en_cell_nbrs(&ix, M, threads))) goto done;
+        double tc = en_now(), pred = 0;
+        if (budget > 0)
+            R = budget;
+        else {
+            int c = en_calibrate(&ix, X, k, threads, nbr, M, recall, &R, &pred);
+            if (c < 0) goto done;
+            if (c > 0) R = 0;
+        }
+        st[10] = (int64_t)(pred * 1e6);
+        st[11] = (int64_t)((en_now() - tc) * 1e9);
+        if (R >= n) R = 0;
+        if (!R) { free(nbr); nbr = NULL; st[10] = 1000000; }
+    }
+    st[9] = R;
+    if ((nblk = en_blocks(&ix, NULL, n, &blk, &maxnr)) < 0) goto done;
+    st[5] = (int64_t)((en_now() - t0) * 1e9) - st[11];
+    ret = en_search(&ix, X, k, threads, nblk, blk, maxnr, NULL, nbr, M, R, NULL, idx, dist, idx32, dist32, marked,
+                    counts, st);
+done:
+    if (stats) memcpy(stats, st, sizeof(st));
     en_index_free(&ix);
     free(blk);
+    free(nbr);
     return ret;
 }
 

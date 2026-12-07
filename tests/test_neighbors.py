@@ -128,6 +128,48 @@ def test_compact_is_the_same_in_32_bits():
     assert np.array_equal(ic, i) and np.array_equal(dc, d.astype(np.float32))
 
 
+def found(idx, want):
+    """per row, how many of its true neighbours (want) idx holds"""
+    return np.array([len(np.intersect1d(a, b)) for a, b in zip(idx, want)])
+
+
+def test_approximate_search():
+    """approx: the same for any number of threads; with every cell a candidate and a budget of all the rows, the
+    exact result; a larger budget never loses a true neighbour; the calibrated recall close to the target; exact
+    distances in order; knn_counts the same neighbours counted."""
+    from eca_neighbors import _core
+
+    X = blobs(20000, 10, seed=5, dup=300)
+    k = 12
+    exact, edist = knn(X, k, num_threads=4)
+    got = [_core.knn(X, k, t, 64, False, True, 0.9) for t in (1, 2, 3, 4)]
+    assert all(np.array_equal(g[0], got[0][0]) and np.array_equal(g[1], got[0][1]) for g in got)
+    idx, dist, st = got[0]
+    assert st[9] > 0 and 0.9 <= st[10] / 1e6 < 0.91  # a budget, and the recall it reaches on the sample
+    assert abs(found(idx, exact).mean() / k - 0.9) < 0.02
+    d64 = np.zeros(idx.shape)  # summed over the dimensions in order, as the search does
+    for t in range(X.shape[1]):
+        d64 += (X[idx, t].astype(np.float64) - X[:, None, t].astype(np.float64)) ** 2
+    d64 = np.sqrt(d64)
+    assert np.array_equal(dist, d64) and (np.diff(dist, axis=1) >= 0).all() and (idx != np.arange(len(X))[:, None]).all()
+    prev = None
+    for R in (100, 400, 1600, 6400):
+        f = found(_core.knn(X, k, 3, 64, False, True, 0.9, R)[0], exact)
+        assert prev is None or (f >= prev).all()
+        prev = f
+    full = _core.knn(X, k, 2, 64, False, True, 0.9, len(X) - 1, 100000)
+    assert full[2][9] == len(X) - 1 and np.array_equal(full[0], exact) and np.array_equal(full[1], edist)
+    marked = np.arange(len(X)) % 3 == 0
+    c = knn_counts(X, k, marked, num_threads=2, cell=64, approx=True, recall=0.9)
+    assert np.array_equal(c, marked[idx].sum(1))
+    i2, d2 = knn(X, k, num_threads=3, cell=64, approx=True, recall=0.9, compact=True)
+    assert np.array_equal(i2, idx) and np.array_equal(d2, dist.astype(np.float32))
+    small = blobs(300, 5)  # too small for the approximate search: exact
+    assert np.array_equal(knn(small, 5, approx=True)[0], knn(small, 5)[0])
+    with pytest.raises(ValueError):
+        knn(X, k, approx=True, recall=0)
+
+
 def test_snn_is_seurats_jaccard():
     rng = np.random.default_rng(2)
     n, k = 60, 6
