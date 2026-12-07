@@ -24,18 +24,19 @@ def _threads(num_threads):
     return max(1, len(os.sched_getaffinity(0)) if num_threads is None else int(num_threads))
 
 
-def knn(X, k, num_threads=None, cell=CELL):
+def knn(X, k, num_threads=None, cell=CELL, compact=False):
     """Each row's k nearest other rows of X by Euclidean distance.
 
     X: rows x dimensions (1 to 1024), searched as float32. k: 1 <= k < rows. num_threads: default the CPUs of the
     process's affinity mask. cell: target rows per k-means cell of the search.
     Returns (indices int64 rows x k, distances float64 rows x k): nearest first by the squared distance summed in
     double over the float32 values, ties by index; the distances are its square roots. The same for any num_threads
-    and any cell. Inputs far from the origin widen the float32 error bounds: still exact, slower (centre them)."""
+    and any cell. Inputs far from the origin widen the float32 error bounds: still exact, slower (centre them).
+    compact: int32 indices and float32 distances (half the memory; the same neighbours)."""
     from . import _core
 
     X = _checked(X, k)
-    idx, dist, _ = _core.knn(X, int(k), _threads(num_threads), int(cell))
+    idx, dist, _ = _core.knn(X, int(k), _threads(num_threads), int(cell), bool(compact))
     return idx, dist
 
 

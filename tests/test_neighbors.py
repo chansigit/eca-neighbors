@@ -120,6 +120,14 @@ def test_duplicates_tie_by_index_and_bad_input():
             knn(*bad)
 
 
+def test_compact_is_the_same_in_32_bits():
+    X = blobs(3000, 13, dup=200)
+    i, d = knn(X, 9, num_threads=3, cell=64)
+    ic, dc = knn(X, 9, num_threads=2, cell=64, compact=True)
+    assert ic.dtype == np.int32 and dc.dtype == np.float32
+    assert np.array_equal(ic, i) and np.array_equal(dc, d.astype(np.float32))
+
+
 def test_snn_is_seurats_jaccard():
     rng = np.random.default_rng(2)
     n, k = 60, 6
