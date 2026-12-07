@@ -2,6 +2,8 @@
 threads and any cell size; duplicates and ties; Seurat's SNN."""
 
 import os
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -250,3 +252,15 @@ def test_snn_is_seurats_jaccard():
     assert (g != g.T).nnz == 0 and g.nnz == np.count_nonzero(want)
     with pytest.raises(ValueError):
         snn(np.array([[0, 1], [0, 2], [0, 1]]))
+
+
+def test_omp_proc_bind_keeps_the_cpu_set():
+    """OMP_PROC_BIND makes libgomp bind the thread that loads it to one CPU; loading the module gives the set back,
+    so the default num_threads is still every CPU of the set"""
+    code = (
+        "import os, numpy as np; a = os.sched_getaffinity(0); import eca_neighbors as e;"
+        "e.knn(np.random.default_rng(0).standard_normal((300, 4)).astype(np.float32), 3);"
+        "assert os.sched_getaffinity(0) == a and e._threads(None) == len(a), (len(a), len(os.sched_getaffinity(0)))"
+    )
+    env = dict(os.environ, OMP_PROC_BIND="close", PYTHONPATH=os.pathsep.join(sys.path))
+    subprocess.run([sys.executable, "-c", code], env=env, check=True)

@@ -40,10 +40,15 @@ def _lib():
                 flags = []
             v4 = {"avx512f", "avx512bw", "avx512cd", "avx512dq", "avx512vl", "avx512_vnni"}
             arch = "v4" if v4 <= set(flags) else "v3"
+        # Under OMP_PROC_BIND libgomp, loaded with the module, binds the loading thread to its first place (one CPU):
+        # the caller's CPU set would shrink to it, and the default num_threads with it. Give the set back.
+        mask = os.sched_getaffinity(0)
         if arch == "v4":
             from . import _core_v4 as m
         else:
             from . import _core as m
+        if os.sched_getaffinity(0) != mask:
+            os.sched_setaffinity(0, mask)
         _LIB = m
     return _LIB
 
