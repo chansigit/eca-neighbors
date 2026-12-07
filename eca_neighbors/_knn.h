@@ -126,6 +126,24 @@ static inline double en_d64(const float *x, const float *y, int d) {
     return s;
 }
 
+/* en_d64(x, row ids[j] of X) for j < m into out, four rows in the lanes of one vector: each lane sums in the same
+ * order with the same roundings (a multiply, then an add: no fused multiply-add), so the same values */
+static void en_d64s(const float *x, const float *X, const int32_t *ids, int m, int d, double *out) {
+    int j = 0;
+    for (; j + 4 <= m; j += 4) {
+        const float *y0 = X + (size_t)ids[j] * d, *y1 = X + (size_t)ids[j + 1] * d, *y2 = X + (size_t)ids[j + 2] * d,
+                    *y3 = X + (size_t)ids[j + 3] * d;
+        __m256d s = _mm256_setzero_pd();
+        for (int t = 0; t < d; t++) {
+            __m256d u = _mm256_sub_pd(_mm256_set1_pd((double)x[t]),
+                                      _mm256_cvtps_pd(_mm_set_ps(y3[t], y2[t], y1[t], y0[t])));
+            s = _mm256_add_pd(s, _mm256_mul_pd(u, u));
+        }
+        _mm256_storeu_pd(out + j, s);
+    }
+    for (; j < m; j++) out[j] = en_d64(x, X + (size_t)ids[j] * d, d);
+}
+
 /* squared norm in double, rounded to float */
 static inline float en_norm(const float *x, int d) {
     double s = 0;
@@ -210,6 +228,23 @@ static int en_cmp_did(const void *a, const void *b) {
     const en_did *x = a, *y = b;
     if (x->d != y->d) return x->d < y->d ? -1 : 1;
     return (x->id > y->id) - (x->id < y->id);
+}
+
+/* by (distance, row): insertion sort for the few of a final band, qsort beyond */
+static void en_sort_did(en_did *a, int m) {
+    if (m > 48) {
+        qsort(a, m, sizeof(en_did), en_cmp_did);
+        return;
+    }
+    for (int i = 1; i < m; i++) {
+        en_did v = a[i];
+        int j = i - 1;
+        while (j >= 0 && (a[j].d > v.d || (a[j].d == v.d && a[j].id > v.id))) {
+            a[j + 1] = a[j];
+            j--;
+        }
+        a[j + 1] = v;
+    }
 }
 
 /* tau: the (k+1)-th smallest upper bound among a row's candidates (itself among them once its cell has been
@@ -631,6 +666,8 @@ static int en_search(const en_index *ix, const float *X, int k, int threads, int
         float *L = en_alloc(sizeof(float) * maxnr * (size_t)Lw);
         en_key *ord = malloc(sizeof(en_key) * nc);
         en_did *band = malloc(sizeof(en_did) * cap);
+        int32_t *bid = malloc(sizeof(int32_t) * cap);
+        double *bdd = malloc(sizeof(double) * cap);
         int *nrow = malloc(sizeof(int) * maxnr), *nkey = malloc(sizeof(int) * maxnr), *srow = malloc(sizeof(int) * maxnr);
         int *hist = malloc(sizeof(int) * (maxg + 1));
         int32_t *cl = nbr ? malloc(sizeof(int32_t) * nc) : NULL;
@@ -638,8 +675,8 @@ static int en_search(const en_index *ix, const float *X, int k, int threads, int
         float *CPb = nbr ? en_alloc(sizeof(float) * (size_t)ngb * d * EN_W) : NULL;
         float *CPNb = nbr ? en_alloc(sizeof(float) * ngb * EN_W) : NULL;
         uint8_t *need = nbr ? malloc((size_t)maxnr * nc) : NULL;
-        if (!bu || !bl || !scr || !tau || !bi || !cnt || !L || !ord || !band || !nrow || !nkey || !srow || !hist ||
-            (nbr && (!cl || !cb || !CPb || !CPNb || !need)))
+        if (!bu || !bl || !scr || !tau || !bi || !cnt || !L || !ord || !band || !bid || !bdd || !nrow || !nkey || !srow ||
+            !hist || (nbr && (!cl || !cb || !CPb || !CPNb || !need)))
             fail++;
 #pragma omp for schedule(dynamic, 1)
         for (int bb = 0; bb < nblk; bb++) {
@@ -799,12 +836,14 @@ static int en_search(const en_index *ix, const float *X, int k, int threads, int
                 int na = 0, nm = 0, nbd = 0;
                 for (int e = 0; e < c; e++) {
                     if (bui[e] < lk) { na++; nm += marked[bii[e]]; }
-                    else if (bli[e] <= tk) {
-                        band[nbd].id = bii[e];
-                        band[nbd++].d = en_d64(xs, X + (size_t)bii[e] * d, d);
-                    }
+                    else if (bli[e] <= tk) bid[nbd++] = bii[e];
                 }
-                qsort(band, nbd, sizeof(en_did), en_cmp_did);
+                en_d64s(xs, X, bid, nbd, d, bdd);
+                for (int e = 0; e < nbd; e++) {
+                    band[e].id = bid[e];
+                    band[e].d = bdd[e];
+                }
+                en_sort_did(band, nbd);
                 for (int e = 0; e < k - na; e++) {
                     if (idx) {
                         idx[(size_t)o * k + e] = band[e].id;
@@ -821,7 +860,7 @@ static int en_search(const en_index *ix, const float *X, int k, int threads, int
             t_f += en_now() - t2w;
         }
         free(bu); free(bl); free(scr); free(tau); free(bi); free(cnt); free(L); free(ord); free(band); free(nrow);
-        free(nkey); free(srow); free(hist); free(cl); free(cb); free(CPb); free(CPNb); free(need);
+        free(nkey); free(srow); free(hist); free(cl); free(bid); free(bdd); free(cb); free(CPb); free(CPNb); free(need);
     }
     st[0] += s_pairs; st[1] += s_kept; st[2] += s_sel; st[4] += s_need;
     st[6] += (int64_t)(t_b * 1e9); st[7] += (int64_t)(t_m * 1e9); st[8] += (int64_t)(t_f * 1e9);
