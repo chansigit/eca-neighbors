@@ -229,6 +229,29 @@ search 5,349, final ranking 368. The budget grows about as n^0.6 (R 4,557 at 1M,
 the time per row does too: 10.9 thread-us a row at 1M (v4, 4 threads, wall x threads), 23.0 at 10M, 78.0 at 95.6M
 (CPU time). The bounds over 513 cells are 18 % of the bounds, search and final thread time here (5 % at 1M, M 64).
 
+**Against the rivals on a whole node** (`runs/rivals5.sh`, job 55010171, EPYC 8224P sh04-14n25, all 24 cores, k 15,
+`snap/37589e4`; end to end, index included, after a warm-up on a small slice; eca the median of 3 runs, the others
+one run each; faiss IVF-Flat with nlist 4 sqrt(n); wall s at the recall reached, peak GB in brackets):
+
+| t1m (1,067,882 x 50) | wall | recall | t10m (10,014,612 x 50) | wall | recall |
+|---|---|---|---|---|---|
+| eca 0.90 | 0.53 | 0.9006 | eca 0.90 | 8.53 | 0.8986 |
+| eca 0.95 (v4, int8) | 0.58 (0.6) | 0.9493 | eca 0.95 (v4, int8) | 10.37 (5.4) | 0.9496 |
+| eca 0.95, v3 (float32) | 0.69 (0.8) | 0.9493 | eca 0.95, v3 (float32) | 15.32 (6.7) | 0.9496 |
+| eca 0.99 | 0.78 | 0.9903 | eca 0.99 | 18.07 | 0.9901 |
+| eca exact | 5.44 | 1 | | | |
+| pynndescent 0.8.0, defaults | 2.89 (1.1) | 0.9141 | pynndescent | 34.48 (8.3) | 0.7971 |
+| faiss IVF-Flat nprobe 8 / 16 / 32 | 13.0 / 14.2 / 19.1 (1.6) | 0.910 / 0.980 / 0.997 | faiss IVF nprobe 8 / 16 / 32 | 197 / 284 / 456 (10) | 0.830 / 0.939 / 0.987 |
+| hnswlib M 16 efc 100, ef 24 / 48 | 11.1 / 12.7 (1.4) | 0.922 / 0.969 | hnswlib ef 24 / 48 | 152 / 172 (13) | 0.826 / 0.905 |
+
+At 0.95 on t1m: 5.0x faster than pynndescent (at 0.914), 22x than hnswlib (0.969), 25x than faiss IVF (0.980). On
+t10m every rival loses recall at its settings and we do not (the budget is calibrated per input): pynndescent 3.3x
+slower at 0.797, hnswlib 17x slower at 0.905, faiss 27x slower at 0.939 and 25x slower at 0.987 than our 0.99. The
+int8 v4 build against float32 v3 at 24 threads: 16 % faster on t1m, 32 % on t10m (the dev runs at 4 threads: 17 %,
+34 %). Our peak memory is the lowest (the input alone is 0.2 / 2.0 GB). Each eca setting's 3 runs give the same recall to
+the last digit. Not run here: Annoy, ParlayANN, brisc (S0's list); faiss HNSW and
+NN-descent lost at 4 threads already (S2-S4 table).
+
 ## 0.0.2: eca-doublet's search, in C (2026-12-06)
 
 Owner 2026-12-06: "要把它的做法搬到 eca-neighbors". Scripts and outputs in
