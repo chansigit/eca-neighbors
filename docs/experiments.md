@@ -70,6 +70,53 @@ Seen once each: the setup took 3.4-5.1 s instead of 0.25-0.6 s in 3 of 12 fresh 
 time with it, so not waiting), never in 5 repeats on the session's node. bench_ann.py now records system time and
 page faults to see whether it is the kernel (page compaction; transparent huge pages are `always` there).
 
+### S5: rivals tuned, settings, where the time goes (2026-12-06)
+
+faiss IVF-Flat swept (`runs/rivals2.txt`, same node type, 4 threads, k 15, t1m): nlist 1024, nprobe 4 / 8 / 16 / 32:
+23.9 / 43.5 / 78.8 / 136.7 s at recall 0.940 / 0.990 / 0.998 / 1.000; nlist 4096, nprobe 4 / 8 / 16 / 32: 17.3 /
+23.2 / 35.0 / 57.2 s at 0.764 / 0.909 / 0.979 / 0.997. Our 0.95 and 0.99 (5.75 and 8.4 s then) are 4-5x faster.
+faiss reaches 0.909 searching 2 x 4096-row lists per row; we need R 3,132 rows for 0.90: its finer cells (260
+rows) and free choice among all lists cost it more distance computations per row than ours save.
+
+Settings (same run, approx, wall s at the recall reached): cell 256: 5.07 / 5.75 / 9.00 s at 0.90 / 0.95 / 0.99 (16 %
+fewer pairs, but the bounds and the calibration cost twice as much); cell 1024: 5.39 / 6.07 / 8.67 s; ncells 32:
+5.46 s at 0.949, ncells 128: 5.87 s at 0.950 (ncells 64: 5.75 s). Kept: cell 512, ncells 64 (32 is within the
+noise of the other changes below; revisit at 10M).
+
+Rejected:
+- **One round of neighbours of neighbours** after a smaller budget (`exp/refine.py`, the 10,000 truth rows refined
+  from the full table): R 2,000 -> recall 0.819 -> 0.883, R 3,132 -> 0.901 -> 0.938: short of 0.95 even from 0.90,
+  and its ~167 candidates a row are random reads, dearer than the ~1,400 rows more of the packed search that reach
+  0.95 directly.
+- **Partial distances on the leading PCs** as a cheaper filter (`exp/partial.py`: 200 rows, their 5,000 / 1,500
+  nearest as what a search visits, at the final k-th distance): the first 16 of 50 PCs hold 62 % of Tahoe's
+  variance and rule out 7.8 % / 1.0 % of the pairs, the first 24 31 % / 9 %. The local distances are spread over
+  all dimensions; nothing to gain.
+- **Ordering a row's cells by bound minus beta x cell radius** (the radius at the median or the 90th percentile of
+  its rows, `exp/keysrc`): R for 0.95 at beta 0.5 / 1.0: 5,017 / 6,085 (median), 5,439 / 7,392 (90th); beta -0.25
+  / -0.5: 4,622 / 4,856; beta 0 (the distance to the centre): 4,557. The centre distance stays.
+
+Kept (each bitwise the same output, sha256 of the t1m result; dev EPYC 8224P, 4 threads, t1m k 15 approx 0.95,
+alternating A/B runs in fresh processes):
+
+| commit | change | before -> after |
+|---|---|---|
+| 3e1c260 | perf: a quarter of the samples in the scalar quickselect (`en_select`, branch misses): AVX2 quickselect, 8 values a step into those below and above the pivot by compress stores; `en_tighten`'s filter likewise | 5.52 -> 4.46 s |
+| 59e895a | the vector quickselect down to 8 values (its last 8 masked) | 4.56 -> 4.26 s |
+| e87ca28 | final ranking: prefetch the band rows (the search reads the packed copy; the rows are cold) | final 2.03 -> 1.62 thread-s, 4.26 -> 4.15 s |
+| 6643e9e | each row's cells: (bound, cell) as one 64-bit integer, minimum by vectorized loops (was a branchy scan per cell taken) | bounds 1.28 -> 0.65 thread-s, 4.17 -> 4.00 s |
+| 9736c2c | calibration's exact search in blocks of 24 consecutive sampled rows (was one block per cell: one or two rows, most of each 6-row tile empty); the same true neighbours, so the same budget | calibration 0.64 -> 0.27 s, 3.97 -> 3.60 s |
+| 7e98518 | S7: a second build for x86-64-v4 (`_core_v4`, the kernel 16 lanes per AVX-512 FMA, each lane the same FMAs in the same order), picked at import from /proc/cpuinfo (`ECA_NEIGHBORS_ARCH=v3|v4`) | Zen 4: 3.60 s both (512-bit operations run as two halves there); exact 200k rows 1.88 -> 1.81 s; Sapphire Rapids (two 512-bit FMA units) to be measured |
+
+Exact search, 200,000 rows of t1m: 2.04 -> 1.81 s over the same commits. t1m approx 0.95 is now 3.60 s: setup 0.39 s,
+calibration 0.27 s, and of the CPU time bounds 0.65, search 9.43 (the FMA kernel about 60 % of all samples), final
+1.64 thread-s. The kernel: 1.7 ns a pair per thread, about 60 % of Zen 4's FMA peak with the epilogue included.
+
+Setup spikes again, now with the data in memory before the timing (the A/B script first read a memmap, whose
+first full pass inside the timing read Lustre: that explained the 12.5 s one): 2.66 and 2.17 s instead of 0.39 s
+in 2 of about 22 uninstrumented runs, none in 28 runs of a build that prints the phases. Open; `exp/spike3.sh`
+records user / system time and page faults around the call.
+
 ## 0.0.2: eca-doublet's search, in C (2026-12-06)
 
 Owner 2026-12-06: "要把它的做法搬到 eca-neighbors". Scripts and outputs in
