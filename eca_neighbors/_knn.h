@@ -86,7 +86,7 @@ static inline int en_put3(__m256 uv, __m256 lv, __m256i iv, int mask, float *bu,
 static inline void en_swapf(float *a, float *b) { float t = *a; *a = *b; *b = t; }
 
 /* the r-th smallest (0-based) of a[0..m), reordering a */
-static float en_select(float *a, int m, int r) {
+static float en_select_scalar(float *a, int m, int r) {
     int lo = 0, hi = m - 1;
     while (hi > lo) {
         int mid = lo + (hi - lo) / 2;
@@ -105,6 +105,39 @@ static float en_select(float *a, int m, int r) {
         else return a[r];
     }
     return a[lo];
+}
+
+/* the r-th smallest (0-based) of a[0..m) (no NaN), reordering a: quickselect partitioning 8 values at a time into
+ * those below and above the pivot (AVX2 compress stores, en_lut), the scalar one below 32 values */
+static float en_select(float *a, int m, int r) {
+    if (m > 4096) return en_select_scalar(a, m, r);
+    float b0[m + 8], b1[m + 8], b2[m + 8], *buf[3] = {b0, b1, b2}, *src = a;
+    int cur = -1; /* src = buf[cur], or a */
+    while (m > 32) {
+        const float x = src[0], y = src[m / 2], z = src[m - 1];
+        const float p = fmaxf(fminf(x, y), fminf(fmaxf(x, y), z)); /* median of three */
+        float *lt = buf[cur == 0 ? 1 : 0], *gt = buf[cur == 2 ? 1 : 2];
+        const __m256 pv = _mm256_set1_ps(p);
+        int nl = 0, ng = 0, i = 0;
+        for (; i + 8 <= m; i += 8) {
+            __m256 v = _mm256_loadu_ps(src + i);
+            int ml = _mm256_movemask_ps(_mm256_cmp_ps(v, pv, _CMP_LT_OQ));
+            int mg = _mm256_movemask_ps(_mm256_cmp_ps(v, pv, _CMP_GT_OQ));
+            _mm256_storeu_ps(lt + nl, _mm256_permutevar8x32_ps(v, _mm256_loadu_si256((const __m256i *)en_lut[ml])));
+            _mm256_storeu_ps(gt + ng, _mm256_permutevar8x32_ps(v, _mm256_loadu_si256((const __m256i *)en_lut[mg])));
+            nl += __builtin_popcount(ml);
+            ng += __builtin_popcount(mg);
+        }
+        for (; i < m; i++) {
+            if (src[i] < p) lt[nl++] = src[i];
+            else if (src[i] > p) gt[ng++] = src[i];
+        }
+        if (r < nl) { src = lt; m = nl; }
+        else if (r < m - ng) return p;
+        else { src = gt; r -= m - ng; m = ng; }
+        cur = src == b0 ? 0 : src == b1 ? 1 : 2;
+    }
+    return en_select_scalar(src, m, r);
 }
 
 static inline float en_up(double x) { /* the float nearest above x */
@@ -257,8 +290,13 @@ static float en_tighten(float *bu, float *bl, int32_t *bi, int *cnt, int k, floa
     int c = *cnt, j = 0;
     memcpy(scr, bu, sizeof(float) * c);
     float t = en_select(scr, c, k);
-    for (int e = 0; e < c; e++)
-        if (bl[e] <= t) { bu[j] = bu[e]; bl[j] = bl[e]; bi[j++] = bi[e]; }
+    const __m256 tv = _mm256_set1_ps(t);
+    for (int e = 0; e < c; e += 8) { /* in place: the 8 read before any of them is written (j <= e) */
+        int mask = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(bl + e), tv, _CMP_LE_OQ));
+        if (c - e < 8) mask &= (1 << (c - e)) - 1;
+        j = en_put3(_mm256_loadu_ps(bu + e), _mm256_loadu_ps(bl + e), _mm256_loadu_si256((const __m256i *)(bi + e)),
+                    mask, bu, bl, bi, j);
+    }
     if (j > B - 2 * EN_W) {
         for (int e = 0; e < j; e++) {
             band[e].id = bi[e];
