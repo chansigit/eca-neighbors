@@ -25,8 +25,8 @@ moves with the load.
 
 ## 0.0.4: GPU search (2026-12-07, branch `gpu`)
 
-Owner 2026-12-07: the approximate search on the GPU, the same index and calibration as the CPU's, rival cuVS. The
-CPU builds the index and calibrates (`_core.plan`); `_gpu.cu` chooses each row's cells and searches them; the result
+Owner 2026-12-07: the approximate search on the GPU, the same index and calibration as the CPU's, rival cuVS. At
+first the CPU built the index and calibrated (`_core.plan`; since c3 the GPU does, below); `_gpu.cu` chooses each row's cells and searches them; the result
 must be the CPU's bit for bit. Runs in `runs/eca-neighbors-gpu-20261207/` (build.sh: nvcc 12.8 + gcc 12.4, then the
 extension in the trixie image; bench_gpu.py: plan + GPU search, recall, and with `cpu` the CPU's search of the same
 input compared). Machine: the dev partition's GPU, a MIG slice of an A30 (14 SMs, 28 blocks of the search; about 2.6
@@ -63,6 +63,12 @@ nested subsets (t1m: 1,067,882 rows, t10m: 10,014,612 rows, 50 PCs).
 | c1 | same build, ECA_NEIGHBORS_CUDA_TF32=0 | t1m | 0.95 | 0.58 | 0.770 | 0.696 | 1.56 | | |
 | c1 | | t1m | 0.99 | 0.59 | 0.797 | 0.807 | 1.59 | | |
 | c1 | | t10m | 0.95 | 5.72 (k-means 0.66) | 12.3 | 0.687 | 20.0 | 76.0 | yes |
+| c3 | the index and the calibration's exact search on the GPU (below) | t1m | 0.95 | 0.25 | 0.462 | 0.696 | 0.94 | 3.10 | yes |
+| c3 | | t10m | 0.95 | 1.86 | 12.3 | 0.687 | 16.4 | 76.3 | yes |
+| c4 | the candidates by tiles; the rows kept on the GPU for the search | t1m | 0.95 | 0.17 | 0.461 | 0.696 | 0.81 | 3.11 | yes |
+| c4 | same build, ECA_NEIGHBORS_CUDA_TF32=0 | t1m | 0.95 | 0.17 | 0.770 | 0.696 | 1.12 | | |
+| c4 | | t1m | 0.99 | 0.17 | 0.795 | 0.807 | 1.15 | | |
+| c4 | | t10m | 0.95 | 1.48 | 12.3 | 0.687 | 15.5 | 76.5 | yes |
 
 "own pairs" = the fraction of the computed pairs that belong to a row's own chosen cells (the rest is tile padding and
 cells chosen by other rows of the group). g1 computed each group's union of cells for all its 64 rows: two thirds of
@@ -173,6 +179,41 @@ point, one level, one cell) give the CPU's plan exactly.
 Left on the CPU: the rows' distances to their centre and the sort, the packing of the rows (which only the CPU's
 search uses: here only the calibration's), the centres' neighbours, the calibration (2.7 s on t10m); and the data is
 uploaded twice (0.26 s on t10m). Step 2 moves those.
+
+### The plan on the GPU, step 2: the index and the calibration's exact search (c2 to c4)
+
+c2 builds the whole index on the GPU (`_gpu.index`; c1's `_gpu.cells` and `plan(asg=)` are gone): c1's k-means,
+the cells' sums and centres as before, each row's distance to its centre rho = sqrt(d64(x, centre)), and the CPU's
+order (cell ascending, rho descending, id ascending) by two stable CUB radix sorts (rho's bits descending with the
+ids as values, then by cell). The same as `en_index_build` to the bit (`tidx.sh`, c2: t1m 0.067 s against the CPU's
+plan 0.669 s; t10m 0.808 s (upload 0.311, k-means 0.384, the rest 0.099) against 7.23 s (setup 4.40); qid, the cells'
+offsets, the centres and each row's cell the same).
+
+The calibration draws S = min(n, 4,000) rows (splitmix64 over S equal ranges of the sorted positions), finds their k
+nearest exactly, then derives the budget from them (`en_calib_budget`: the centres' neighbours, the bounds, the recall
+of each R). Any exact search gives the same k nearest by (double distance, id), so the exact part can run on the GPU
+and the budget stays on the CPU (`_core.calibrate`, `en_calib`: 0.26 s on t10m). Measured first (`passing*.py`, t10m,
+4,000 samples): an upper bound from the sample's own cell is a median 1.068 times the true k-th distance (p90 1.124;
+from the nearest cells up to 2,048 rows 1.025); the cells whose lower bound passes hold 1.79 M rows a sample, but only
+275,130 (2.75 %) are in the prefix of each cell by rho that the triangle inequality leaves; samples grouped to share
+tiles of rows wasted most of the work (groups of 64 samples: 10 % of the pairs useful).
+
+c3: `k_ub` takes the upper bound from up to 1,024 rows of the sample's own cell (kth by 32 bits, exact); `k_cand`, a
+block a cell, lists the samples whose bound passes and the prefix of the cell by rho each needs, and keeps the pairs
+whose float lower bound (with its margin) is at most the bound (up to 4,096 a sample); `k_final` computes their double
+distances and takes the k smallest by (distance, id); a sample whose candidates overflowed runs again with the k-th
+of the kept ones as its bound. The whole pipeline the same as the CPU's (tests: 24 passed; t1m and t10m every row the
+same). t10m: index 1.61 s (calibration rows 0.79), budget 0.26 s, total 20.0 -> 16.4 s; t1m 1.25 -> 0.94 s. nsys of c3
+on t10m (`nsys.sh`, `prof_idx.py`): `k_cand` 741 ms (one thread a pair, no reuse of the rows), the uploads 0.31 s for
+the index and 0.51 s again for the search.
+
+c4: `k_cand` by tiles as `k_assign` (64 samples x 64 rows, 4 x 4 a thread, 16 dimensions a step), the samples of a cell
+sorted by the number of 64-row chunks of their prefix (a counting sort in shared memory), so a tile computes only the
+chunks its samples need; the index keeps the rows on the GPU for the search (`index(keep=True)`, `search(kept=)`).
+t10m: calibration rows 0.79 -> 0.46 s (`k_cand` 396 ms, then two rounds of 33 ms for the samples that overflowed), the
+search's upload 0.51 -> 0.07 s, total 16.4 -> 15.5 s (the CPU 76.5 s), the same result. Left at t10m: the plan 1.48 s
+(upload 0.26, k-means 0.39, index 0.10, calibration rows 0.46, budget on the CPU 0.26), cells 0.91, the search 12.3 s
+(79 % of the total), results 0.45.
 
 ### cuVS 26.10 on the same GPU (2026-12-07, `cuvs.sh`, `bench_cuvs.py`, job 55100720)
 

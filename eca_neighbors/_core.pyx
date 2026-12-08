@@ -15,23 +15,19 @@ cdef extern from "_knn.h" nogil:
     int en_knn(const float *X, int n, int d, int k, int threads, int cell, int approx, double recall,
                int64_t budget, int M, int64_t *idx, double *dist, int32_t *idx32, float *dist32,
                const uint8_t *marked, int32_t *counts, int64_t *stats)
+    int en_calib(const float *X, int n, int d, int k, int threads, const int32_t *qid, const int32_t *rc,
+                 const int32_t *co, int C, const float *cen, const int32_t *ti, int S, double recall, int64_t budget,
+                 int M, int32_t **nbrp, int *Mp, int64_t *Rp, int64_t *stats)
     int en_plan(const float *X, int n, int d, int k, int threads, int cell, double recall, int64_t budget, int M,
-                const int32_t *asg0, int C0, int32_t *qid, int *Cp, int32_t **cop, float **cenp, int32_t **nbrp,
-                int *Mp, int64_t *Rp, int64_t *stats)
+                int32_t *qid, int *Cp, int32_t **cop, float **cenp, int32_t **nbrp, int *Mp, int64_t *Rp,
+                int64_t *stats)
 
 
-def plan(const float[:, ::1] X, int k, int threads, int cell, double recall=0.95, int64_t budget=0, int ncells=64,
-         const int32_t[::1] asg=None, int ncell=0):
+def plan(const float[:, ::1] X, int k, int threads, int cell, double recall=0.95, int64_t budget=0, int ncells=64):
     """The approximate search's plan for the GPU (en_plan in _knn.h): (qid int32 n: the row at each sorted position,
     co int32 C + 1: the cell offsets, cen float32 C x d: the centres, nbr int32 C x M: each cell's neighbour cells,
-    R: the row budget, stats). R 0: the exact search, nbr None. asg (with ncell): the k-means cells computed already
-    (_gpu.cells)."""
+    R: the row budget, stats). R 0: the exact search, nbr None."""
     cdef int n = X.shape[0], d = X.shape[1], C = 0, M = 0, ret
-    cdef const int32_t *a0 = NULL
-    if asg is not None:
-        if asg.shape[0] != n:
-            raise ValueError("asg must hold one cell per row")
-        a0 = &asg[0]
     cdef int64_t R = 0
     cdef int32_t *co = NULL
     cdef int32_t *nbr = NULL
@@ -41,8 +37,8 @@ def plan(const float[:, ::1] X, int k, int threads, int cell, double recall=0.95
     cdef int32_t[::1] q = qid
     cdef int64_t[::1] s = stats
     with nogil:
-        ret = en_plan(&X[0, 0], n, d, k, threads, cell, recall, budget, ncells, a0, ncell, &q[0], &C, &co, &cen, &nbr,
-                      &M, &R, &s[0])
+        ret = en_plan(&X[0, 0], n, d, k, threads, cell, recall, budget, ncells, &q[0], &C, &co, &cen, &nbr, &M, &R,
+                      &s[0])
     if ret:
         raise MemoryError("eca_neighbors: out of memory in the neighbour search")
     try:
@@ -54,6 +50,34 @@ def plan(const float[:, ::1] X, int k, int threads, int cell, double recall=0.95
         free(cen)
         free(nbr)
     return qid, coa, cena, nbra, R, stats
+
+
+def calibrate(const float[:, ::1] X, int k, int threads, const int32_t[::1] qid, const int32_t[::1] rc,
+              const int32_t[::1] co, const float[:, ::1] cen, const int32_t[:, ::1] ti, double recall=0.95,
+              int64_t budget=0, int ncells=64):
+    """(nbr int32 C x M, R, stats): the approximate search's neighbour cells and row budget (en_calib in _knn.h)
+    from an index built elsewhere and its calibration rows' exact neighbours (_gpu.index); the same as plan()'s. R 0:
+    the exact search, nbr None."""
+    cdef int n = X.shape[0], d = X.shape[1], C = cen.shape[0], S = ti.shape[0], M = 0, ret
+    if qid.shape[0] != n or rc.shape[0] != n or co.shape[0] != C + 1 or cen.shape[1] != d:
+        raise ValueError("calibrate: an index of another shape")
+    if S and ti.shape[1] != k:
+        raise ValueError("calibrate: ti must hold k rows per calibration row")
+    cdef int64_t R = 0
+    cdef int32_t *nbr = NULL
+    stats = np.zeros(EN_NSTATS, dtype=np.int64)
+    cdef int64_t[::1] s = stats
+    cdef const int32_t *tp = &ti[0, 0] if S else NULL
+    with nogil:
+        ret = en_calib(&X[0, 0], n, d, k, threads, &qid[0], &rc[0], &co[0], C, &cen[0, 0], tp, S, recall, budget,
+                       ncells, &nbr, &M, &R, &s[0])
+    if ret:
+        raise MemoryError("eca_neighbors: out of memory in the calibration (or ti not of the calibration's rows)")
+    try:
+        nbra = np.asarray(<int32_t[:C, :M]> nbr).copy() if nbr != NULL else None
+    finally:
+        free(nbr)
+    return nbra, R, stats
 
 
 def knn(const float[:, ::1] X, int k, int threads, int cell, bint compact=False, bint approx=False,

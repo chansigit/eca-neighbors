@@ -288,10 +288,23 @@ def test_device_checked():
                 knn(X, 5, approx=True, device="cuda", devices=bad)
 
 
+def _calib_rows(n, S=4000):
+    """en_calib_rows: one sorted position drawn in each of min(n, S) equal ranges (splitmix64 from 0xCA11B8A7E)"""
+    S, m, s, out = min(n, S), (1 << 64) - 1, 0xCA11B8A7E, []
+    for j in range(S):
+        s = (s + 0x9E3779B97F4A7C15) & m
+        z = ((s ^ (s >> 30)) * 0xBF58476D1CE4E5B9) & m
+        z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & m
+        lo, hi = n * j // S, n * (j + 1) // S
+        out.append(lo + ((z ^ (z >> 31)) % (hi - lo)))
+    return np.array(out)
+
+
 @pytest.mark.skipif(not _gpu_ok(), reason="built without CUDA, or no CUDA device")
-def test_gpu_cells_same_as_cpu():
-    """The GPU's k-means cells (_gpu.cells) give the CPU's plan bit for bit: two levels with several cell sizes, one
-    level (fewer than 4 cells), one cell; duplicates, far from the origin, half the rows one point."""
+def test_gpu_index_same_as_cpu():
+    """The GPU's index (_gpu.index) is the CPU's bit for bit, its calibration rows' neighbours the exact ones, and the
+    budget from them (_core.calibrate) the CPU's: two levels with several cell sizes, one level (fewer than 4 cells),
+    one cell; duplicates, far from the origin, half the rows one point."""
     from eca_neighbors import _core, _gpu
 
     Y = blobs(4000, 8, seed=11)
@@ -306,11 +319,15 @@ def test_gpu_cells_same_as_cpu():
     for X, cell_sizes in cases:
         for cell in cell_sizes:
             want = _core.plan(X, 12, 3, cell, 0.95)
-            asg, C, _ = _gpu.cells(X, cell, 3)
-            got = _core.plan(X, 12, 3, cell, 0.95, asg=asg, ncell=C)
-            for w, g in zip(want[:4], got[:4]):
-                assert (w is None and g is None) or np.array_equal(w, g), (X.shape, cell)
-            assert want[4] == got[4], (X.shape, cell)
+            qid, rc, co, cen, ti, _, _ = _gpu.index(X, 12, cell, 3)
+            for w, g in zip(want[:3], (qid, co, cen)):
+                assert np.array_equal(w, g), (X.shape, cell)
+            assert np.array_equal(rc[qid], np.repeat(np.arange(len(co) - 1), np.diff(co))), (X.shape, cell)
+            exact = _core.knn(X, 12, 3, cell)[0]
+            assert np.array_equal(ti, exact[qid[_calib_rows(len(X))]]), (X.shape, cell)
+            nbr, R, _ = _core.calibrate(X, 12, 3, qid, rc, co, cen, ti, 0.95)
+            assert (nbr is None and want[3] is None) or np.array_equal(nbr, want[3]), (X.shape, cell)
+            assert R == want[4], (X.shape, cell)
 
 
 @pytest.mark.skipif(not _gpu_ok(), reason="built without CUDA, or no CUDA device")
