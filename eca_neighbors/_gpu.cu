@@ -1,5 +1,6 @@
-// eca-neighbors' approximate search on an NVIDIA GPU (0.0.4). The CPU builds the index and calibrates the row budget
-// (en_plan in _knn.h); here each row chooses its cells as en_search does (the lower bounds of its distance to its
+// eca-neighbors' approximate search on NVIDIA GPUs (0.0.4). eng_index builds the index as en_plan in _knn.h does and
+// finds the calibration rows' exact neighbours; the CPU computes the row budget from them (en_calib_budget). Then
+// eng_search: each row chooses its cells as en_search does (the lower bounds of its distance to its
 // cell's centre and to its M neighbour cells' by the same float and double operations, nearest first by (bound,
 // cell) until they hold R rows) and gets the exact k nearest among their rows (the squared distance summed in double,
 // ties to the lower row): the same neighbours and distances as knn(approx=True) on the CPU, bit for bit.

@@ -313,6 +313,24 @@ CAGRA spends nearly all of its time building its graph on this slice; graph degr
 in the job's 40 minutes. At 0.95 eca g5 is about 3.5x faster than the fastest cuVS method (IVF-Flat, interpolated),
 at 0.99 about 4x; NN-descent about 10x slower than eca at 0.99. g12: about 4.5x IVF-Flat at 0.95, 5x at 0.99.
 
+### Wheels with the GPU search (2026-12-08, `wheels-try.n5LW`, `relcheck.sh`, `cpucheck.sh`)
+
+`tools/build-wheels.sh` of 75214da with CUDA 12.8 (one object, every architecture 70 to 90, per kind), 8 to 9 minutes
+a kind on the session node. general (manylinux_2_28 image): about 6 MB a wheel, tagged manylinux_2_24 (the GPU module
+needs GLIBCXX_3.4.22; the CUDA runtime linked in, no libcudart needed). manylinux2014 (Sherlock's GCC 14.2 in the
+manylinux2014 image): about 9 MB, GLIBC_2.17 at most, no libstdc++ needed, no GNU-unique symbols. Two first tries
+failed: pip built numpy 2.3+ from source in the 2014 image (no 2014 wheels; now PIP_PREFER_BINARY=1), and CentOS 7's
+assembler (binutils 2.27) knows no vpdpbusd (the v4 build; now the image's devtoolset-10 binutils 2.35).
+
+| wheel (cp312) | where | suite | t1m GPU s | same as CPU |
+|---|---|---|---|---|
+| general | dev A30 slice, trixie image | 24 passed, 1 skipped | 0.813 | yes |
+| manylinux2014 | dev A30 slice, CentOS 7 host Python (numpy 2.2.6, scipy 1.16.3) | 24 passed, 1 skipped | 0.812 | yes |
+| general, v4 / v3 | dev EPYC 8224P (Zen 4), no GPU | 22 passed, 3 skipped each | | |
+| manylinux2014, v4 / v3 | the same, host Python | 22 passed, 3 skipped each | | |
+
+The manylinux2014 module imported before scipy's cKDTree works (the GNU-unique trap).
+
 ## 0.0.3: approximate search (2026-12-06, branch `approx`)
 
 Owner 2026-12-06: the next version adds an approximate search, the fastest anywhere at the same recall; default

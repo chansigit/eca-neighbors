@@ -1,5 +1,6 @@
 # distutils: language = c++
-"""GPU part of eca-neighbors: the approximate search on an NVIDIA GPU (_gpu.cu), after the CPU's plan (_core.plan).
+"""GPU part of eca-neighbors (_gpu.cu) on NVIDIA GPUs: the index and the calibration rows' exact neighbours (index),
+then, with the row budget the CPU computes from them (_core.calibrate), the approximate search (search).
 Built only with ECA_NEIGHBORS_CUDA (setup.py); arguments are checked by knn() in __init__.py."""
 import numpy as np
 

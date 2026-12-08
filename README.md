@@ -1,13 +1,15 @@
 # eca-neighbors
 
 Exact or approximate k-nearest neighbours and Seurat's shared-nearest-neighbour graph for cells x dimensions
-embeddings (PCA, Harmony), on the CPU, in C (AVX2 or AVX-512, OpenMP).
+embeddings (PCA, Harmony), on the CPU, in C (AVX2 or AVX-512, OpenMP); since 0.0.4 the approximate search on NVIDIA
+GPUs too (CUDA), with the same result bit for bit.
 
 ```python
 from eca_neighbors import knn, knn_counts, snn
 
 idx, dist = knn(X, 15)              # rows x k, int64 and float64, nearest first, ties by index
 idx, dist = knn(X, 15, approx=True, compact=True)  # 95 % of the true neighbours on average; int32 and float32
+idx, dist = knn(X, 15, approx=True, device="cuda")  # the same, bit for bit, on the GPU (devices=4: on four)
 graph = snn(idx)                    # Jaccard of the neighbour sets (each with the cell itself), pruned below 1/15
 counts = knn_counts(X, 212, marked) # int32: how many of each row's 212 nearest other rows are marked (bool per row)
 ```
@@ -34,12 +36,33 @@ counts = knn_counts(X, 212, marked) # int32: how many of each row's 212 nearest 
   approximate search a third faster on Zen 4 (it bounds distances from int8 values). `ECA_NEIGHBORS_ARCH=v3|v4`
   forces one.
 
+## GPUs (since 0.0.4)
+
+`knn(X, k, approx=True, device="cuda")` runs the approximate search on NVIDIA GPUs and returns the CPU's neighbours
+and distances bit for bit: the GPU's float32 (or TF32) estimates only filter, with error bounds, and the neighbours
+are ranked by the same double distances. The index and the 4,000 calibration rows' exact neighbours are computed on
+the (first) GPU, the row budget from them on the CPU, then the rows are searched on the GPUs.
+
+- `devices`: None the current device, an int n the first n, a list the devices named. Each holds all of X and
+  searches its share of the rows; the result does not depend on them.
+- Volta (sm_70) and newer; on Ampere (sm_80) and newer on the tensor cores in TF32 (`ECA_NEIGHBORS_CUDA_TF32=0`
+  turns that off: the same result, slower). The CUDA runtime is linked in: only the driver is needed.
+- Device memory: X and the rows' differences from their cells' centres, each rows x dimensions (rounded up to 8) x
+  4 bytes, plus buffers: all of Tahoe-100M (95.6M x 50) needs about 43 GB on each device.
+- The exact search (`approx=False`) and `knn_counts` run on the CPU only.
+- Speed, Tahoe subsets, 50 PCs, k 15, recall 0.95, end to end (index, calibration, search, results back): 1.07M
+  rows 0.69 s on a quarter of an A30 (a MIG slice of 14 SMs; 0.96 s at recall 0.99) against 3.1 s on 4 Zen 3
+  cores; 10.0M rows 12.2 s against 76.5 s. On the same slice cuVS 26.10 took 8.9 s for recall 0.985 with IVF-Flat
+  and 22 s for 0.979 with NN-descent (1.07M rows; docs/experiments.md).
+
 Install: `pip install eca-neighbors`. PyPI has wheels for Linux on x86-64, CPython 3.10 to 3.13, glibc 2.17 or newer
 (CentOS 7 included: 0.0.2 checked there 2026-12-06, the same neighbours as scipy's cKDTree; numpy 2.3 and later have
 no wheels for glibc 2.17, so there `pip install --prefer-binary eca-neighbors` lets pip pick a numpy and scipy that
-have wheels); the GitHub [releases](https://github.com/chansigit/eca-neighbors/releases) carry the same. They come from
-`OUT=<dir> bash tools/build-wheels.sh <commit>` (apptainer, the manylinux_2_28 image); `OUT=<dir> bash build-wheel.sh
-3.12` builds one wheel of HEAD in python:3.12-trixie. From source: `pip install .` (a C compiler with OpenMP,
-Cython >= 3, numpy).
+have wheels); the GitHub [releases](https://github.com/chansigit/eca-neighbors/releases) carry the same. Since 0.0.4
+the wheels carry the GPU search; they come from `OUT=<dir> CUDA=<toolkit> bash tools/build-wheels.sh general <commit>`
+(apptainer, the manylinux_2_28 image) and, for glibc 2.17, `... GCC=<GCC 13+ prefix> ... manylinux2014 <commit>`;
+`OUT=<dir> bash build-wheel.sh 3.12` builds one CPU wheel of HEAD in python:3.12-trixie. From source: `pip install .`
+(a C compiler with OpenMP, Cython >= 3, numpy); `ECA_NEIGHBORS_CUDA=<CUDA toolkit> pip install .` adds the GPU search
+(nvcc 12; `ECA_NEIGHBORS_CUDA_ARCHS`, default `70,75,80,86,89,90`, lists the GPU generations compiled).
 
 Tests: `python -m pytest tests` (numpy, scipy).

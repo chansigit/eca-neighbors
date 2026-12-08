@@ -1,4 +1,5 @@
-"""k-nearest neighbours and the shared-nearest-neighbour graph of a cells x dimensions embedding, on the CPU.
+"""k-nearest neighbours and the shared-nearest-neighbour graph of a cells x dimensions embedding, on the CPU
+(the approximate search on NVIDIA GPUs too).
 
 knn(X, k) finds each row's k nearest other rows (Euclidean), exactly: nearest by the squared distance summed in
 double over the float32 values, ties to the lower row. The search (C, AVX2 or AVX-512 VNNI, OpenMP; _knn.h, from eca-doublet's) groups
@@ -72,8 +73,9 @@ def knn(X, k, num_threads=None, cell=CELL, approx=False, recall=0.95, compact=Fa
     exact for the sample). Distances are exact and nearest first, ties
     by index; the result is still the same for any num_threads (not for any cell). The exact search when no budget
     reaches `recall` or the input is small.
-    device: "cuda" runs the approximate search's search on CUDA devices (the index and the calibration stay on the
-    CPU): the same result as on the CPU, bit for bit. Needs approx=True and a build with CUDA.
+    device: "cuda" runs the approximate search on CUDA devices (the index and the calibration rows' exact neighbours
+    on the first, the row budget from them on the CPU): the same result as on the CPU, bit for bit. Needs approx=True
+    and a build with CUDA (the PyPI wheels have it).
     devices (device "cuda"): None the current device, an int n the first n, or a list of device numbers; each holds
     all of X and searches its share of the rows. The result does not depend on them."""
     X = _checked(X, k)
