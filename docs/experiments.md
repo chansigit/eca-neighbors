@@ -55,6 +55,10 @@ nested subsets (t1m: 1,067,882 rows, t10m: 10,014,612 rows, 50 PCs).
 | g12 | same build, ECA_NEIGHBORS_CUDA_TF32=0 | t1m | 0.95 | 0.66 | 0.779 | 0.696 | 1.64 | | |
 | g12 | | t1m | 0.99 | 0.66 | 0.902 | 0.807 | 1.77 | | |
 | g12 | | t10m | 0.95 | 7.30 | 14.2 (cells 0.92) | 0.687 | 23.7 | 76.0 | yes |
+| g19 | g13 to g19 (next section) | t1m | 0.95 | 0.67 | 0.462 | 0.696 | 1.33 | 3.12 | yes |
+| g19 | same build, ECA_NEIGHBORS_CUDA_TF32=0 | t1m | 0.95 | 0.66 | 0.770 | 0.696 | 1.64 | | |
+| g19 | | t1m | 0.99 | 0.67 | 0.795 | 0.807 | 1.66 | | |
+| g19 | | t10m | 0.95 | 7.28 | 12.3 (cells 0.91) | 0.687 | 21.9 | 76.1 | yes |
 
 "own pairs" = the fraction of the computed pairs that belong to a row's own chosen cells (the rest is tile padding and
 cells chosen by other rows of the group). g1 computed each group's union of cells for all its 64 rows: two thirds of
@@ -109,6 +113,13 @@ what makes the deferred tightening and the approximate kth below exact.
 | g10 | rows and centres padded to a multiple of 8 floats on the GPU; the TF32 staging by float4 loads, 4 threads a row | 96 / 2 / 10 | **0.528** | 459 | 2.60 |
 | g11 | the settings above as constants | 96 / 2 / 10 | 0.528 (cells 0.096) | 459 | 2.60 |
 | g12 | cells: the bounds' dot products by float4 loads (the same order of operations) | 96 / 2 / 10 | 0.527 (cells **0.058**) | 459 | 2.60 |
+| g13 | TF32 staging: the rows' loads issued before the step's products, the centre subtracted after them (it waited on the loads) | 96 / 2 / 10 | 0.508 | 459 | 2.60 |
+| g14 | compact: 4 chunks of 32 loaded before any is written (4 loads in flight; `__syncwarp` between reads and writes) | 96 / 2 / 10 | 0.491 | 459 | 2.60 |
+| g15 | g14, the squared norms published at the last staging barrier (one barrier less) and no barrier after a tile's tightening | 96 / 2 / 10 | 0.497 | 459 | 2.60 |
+| g16 | g14, only the norms at the last staging barrier | 96 / 2 / 10 | 0.494 | 459 | 2.60 |
+| g17 | g14, only no barrier after a tile's tightening (a row's buffer stays its warp's until the next tile's first barrier) | 96 / 2 / 10 | 0.488 | 459 | 2.60 |
+| g18 | g17, the double distances (d64) by float4 loads, the same order | 96 / 2 / 10 | **0.482** | 459 | 2.60 |
+| g19 | the pair test reads a thread's two adjacent candidates' positions and norms as one int2 and one float2 (half the shared-memory loads) | 96 / 2 / 10 | **0.461** | 459 | 2.60 |
 
 B = the buffer's size after which a row is tightened (from k: (2(k + 1) + 64) rounded up to 16, 96 at k 15); slack =
 tiles of 16 candidates the buffer may grow past B within a cell before it must be tightened at once. Kept: candidates
@@ -122,7 +133,12 @@ about 13 %, the pair test 8 %, the final double-precision step 5 %. g10 then cut
 rows instead of one float a thread) and the rest of kth (10 bits). The cells step rose from 0.080 to 0.096 s with
 the padded rows; g12 reads the rows and centres there by float4 (the d dimensions in order, the rest one by one, so
 the bounds stay en_bounds' to the bit): 0.058 s. g12 on t10m: search 21.8 -> 14.2 s, total 31.8 -> 23.7 s (CPU 76.0
-s), the same result; the plan (CPU, 4 threads, 7.3 s) is now a third of the total there.
+s), the same result; the plan (CPU, 4 threads, 7.3 s) is now a third of the total there. The ncu profile of g12 (300,000 rows, 104.6 ms; g8b 136 ms): stalls
+on global loads 29.5 % (the candidates' staging 15 %, compact 5 %, the double distances 4 %), fixed-latency
+dependencies 17.7 %, barriers 15.6 %, shared-memory loads 12.5 % (the pair test); issue slots busy 39 %, occupancy 25
+% (128 registers). g13 to g18 took the loads out of the way (g15, g16 rejected: folding the norms into the staging
+barrier cost more than the barrier). ncu of g18: 94.9 ms (stalls: global loads 28 %, fixed latency 18.5 %, shared
+loads 15 %, barriers 12.7 %); the test's shared loads were the largest single item left, g19 halved them.
 
 Several GPUs (`devices=`): the groups are split by rows into contiguous ranges, one per GPU, each with a full copy of
 the data; a row's result does not depend on the other rows', so the result is the same for any number of GPUs (tested

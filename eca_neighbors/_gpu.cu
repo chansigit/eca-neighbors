@@ -277,40 +277,59 @@ __device__ float kth(const float *U, int m, int r, int rounds) {
     return fminf(f, __uint_as_float(hi & 0x80000000u ? hi ^ 0x80000000u : ~hi));  // never past the largest (nor NaN)
 }
 
-// the candidates with lower bound <= t moved to the front, in order; returns their number
+// the candidates with lower bound <= t moved to the front, in order; returns their number. CU chunks of 32 are read
+// before any is written (the loads in flight together; a write never goes past the element it moves)
+constexpr int CU = 4;
 __device__ int compact(float *U, float *L, int32_t *P, int m, float t) {
     const int lane = threadIdx.x & 31;
     int j = 0;
-    for (int e0 = 0; e0 < m; e0 += 32) {
-        const int e = e0 + lane;
-        float u = 0.f, l = 0.f;
-        int32_t p = 0;
-        if (e < m) {
-            u = U[e];
-            l = L[e];
-            p = P[e];
+    for (int e0 = 0; e0 < m; e0 += 32 * CU) {
+        float u[CU], l[CU];
+        int32_t p[CU];
+#pragma unroll
+        for (int c = 0; c < CU; c++) {
+            const int e = e0 + 32 * c + lane;
+            l[c] = FLT_MAX;
+            if (e < m) {
+                u[c] = U[e];
+                l[c] = L[e];
+                p[c] = P[e];
+            }
         }
-        const bool keep = e < m && l <= t;
-        const unsigned b = __ballot_sync(FULL, keep);
-        if (keep) {
-            const int o = j + __popc(b & ((1u << lane) - 1));
-            U[o] = u;
-            L[o] = l;
-            P[o] = p;
+        __syncwarp();  // every lane's reads before any lane's writes
+#pragma unroll
+        for (int c = 0; c < CU; c++) {
+            const bool keep = e0 + 32 * c + lane < m && l[c] <= t;
+            const unsigned b = __ballot_sync(FULL, keep);
+            if (keep) {
+                const int o = j + __popc(b & ((1u << lane) - 1));
+                U[o] = u[c];
+                L[o] = l[c];
+                P[o] = p[c];
+            }
+            j += __popc(b);
         }
-        j += __popc(b);
         __syncwarp();
     }
     return j;
 }
 
 // en_d64: the squared distance summed in double in dimension order, a multiply then an add (no fused multiply-add)
+// (x and y rows of Xs: 16-byte aligned, read 4 floats at a time; the same order)
 __device__ __forceinline__ double d64(const float *x, const float *y, int d) {
     double s = 0;
-    for (int t = 0; t < d; t++) {
-        const double u = __dsub_rn((double)x[t], (double)y[t]);
+    auto add = [&](float a, float c) {
+        const double u = __dsub_rn((double)a, (double)c);
         s = __dadd_rn(s, __dmul_rn(u, u));
+    };
+    for (int t = 0; t < d >> 2; t++) {
+        const float4 a = ((const float4 *)x)[t], c = ((const float4 *)y)[t];
+        add(a.x, c.x);
+        add(a.y, c.y);
+        add(a.z, c.z);
+        add(a.w, c.w);
     }
+    for (int t = d & ~3; t < d; t++) add(x[t], y[t]);
     return s;
 }
 
@@ -383,8 +402,9 @@ __global__ void __launch_bounds__(NT, 2)
     float(*Cs)[DK][TC + 4] = (float(*)[DK][TC + 4])(stg + 2 * DK * (TQ + 4));
     uint32_t(*As)[TQ][SA] = (uint32_t(*)[TQ][SA])stg;
     uint32_t(*Bs)[TC][SA] = (uint32_t(*)[TC][SA])(stg + 2 * TQ * SA);
-    __shared__ float cnrm[TC], qnrm[TQ];  // squared norms: the candidates' (float32), the tile's rows' and theirs (TF32)
-    __shared__ int32_t cpos[TC];
+    // squared norms: the candidates' (float32), the tile's rows' and theirs (TF32); 8-byte aligned: read in pairs
+    __shared__ __align__(8) float cnrm[TC], qnrm[TQ];
+    __shared__ __align__(8) int32_t cpos[TC];
     __shared__ int gsh, nsel;
     extern __shared__ __align__(16) unsigned char dsh[];
     uint32_t *um = (uint32_t *)dsh;  // W words: the union of the group's rows' cells
@@ -538,7 +558,7 @@ __global__ void __launch_bounds__(NT, 2)
                             const int kq = tid % Q4 * 4, r0 = tid / Q4;
                             const float *cb = cen + (int64_t)b * dp;
                             const float4 z4 = make_float4(0.f, 0.f, 0.f, 0.f);
-                            float4 ra[NA], rb[NB];
+                            float4 ra[NA], rb[NB], cv;  // loaded before the step's products, used after them
                             float ua[NA], ub[NB];
 #pragma unroll
                             for (int i = 0; i < NA; i++) ua[i] = 0.f;
@@ -551,16 +571,16 @@ __global__ void __launch_bounds__(NT, 2)
                             auto load = [&](int t0) {
                                 const int t = t0 + kq;
                                 const bool in = t < dp;
-                                const float4 cv = in ? *(const float4 *)(cb + t) : z4;
+                                cv = in ? *(const float4 *)(cb + t) : z4;
 #pragma unroll
                                 for (int i = 0; i < NA; i++) {
                                     const int r = r0 + RS * i;
-                                    ra[i] = r < nqt && in ? sub(*(const float4 *)(Xs + (int64_t)(p0 + ql[qt + r]) * dp + t), cv) : z4;
+                                    ra[i] = r < nqt && in ? *(const float4 *)(Xs + (int64_t)(p0 + ql[qt + r]) * dp + t) : z4;
                                 }
 #pragma unroll
                                 for (int i = 0; i < NB; i++) {
                                     const int r = r0 + RS * i;
-                                    rb[i] = r < nt && in ? sub(*(const float4 *)(Xs + (int64_t)(s0 + r) * dp + t), cv) : z4;
+                                    rb[i] = r < nt && in ? *(const float4 *)(Xs + (int64_t)(s0 + r) * dp + t) : z4;
                                 }
                             };
                             auto put = [](uint32_t *a, float4 v, float &nrm) {
@@ -572,9 +592,9 @@ __global__ void __launch_bounds__(NT, 2)
                             };
                             auto store = [&](int buf) {
 #pragma unroll
-                                for (int i = 0; i < NA; i++) put(As[buf][r0 + RS * i] + kq, ra[i], ua[i]);
+                                for (int i = 0; i < NA; i++) put(As[buf][r0 + RS * i] + kq, sub(ra[i], cv), ua[i]);
 #pragma unroll
-                                for (int i = 0; i < NB; i++) put(Bs[buf][r0 + RS * i] + kq, rb[i], ub[i]);
+                                for (int i = 0; i < NB; i++) put(Bs[buf][r0 + RS * i] + kq, sub(rb[i], cv), ub[i]);
                             };
                             // warp (wm, wn): rows wm 32 .., candidates wn 32 ..; fragment rows g, columns t4
                             const int wm = warp >> 2, wn = warp & 3, g = lane >> 2, t4 = lane & 3;
@@ -637,13 +657,14 @@ __global__ void __launch_bounds__(NT, 2)
                                     const int q = ql[qt + rr], pq = p0 + q;
                                     const float th = tau[q], nu = qnrm[rr];
 #pragma unroll
-                                    for (int ni = 0; ni < 4; ni++)
-#pragma unroll
-                                        for (int e = 0; e < 2; e++) {
-                                            const int cc = wn * 32 + ni * 8 + 2 * t4 + e, cp = cpos[cc];
-                                            if (cp >= 0 && cp != pq)
-                                                test(q, cp, acc[mi * 16 + ni * 4 + 2 * h + e], nu + cnrm[cc], th);
-                                        }
+                                    for (int ni = 0; ni < 4; ni++) {
+                                        const int c0 = wn * 32 + ni * 8 + 2 * t4;  // its columns c0, c0 + 1
+                                        const int2 cp = *(const int2 *)(cpos + c0);
+                                        const float2 cn = *(const float2 *)(cnrm + c0);
+                                        const float *a = acc + mi * 16 + ni * 4 + 2 * h;
+                                        if (cp.x >= 0 && cp.x != pq) test(q, cp.x, a[0], nu + cn.x, th);
+                                        if (cp.y >= 0 && cp.y != pq) test(q, cp.y, a[1], nu + cn.y, th);
+                                    }
                                 }
                         }
                         if (!tid) {
@@ -655,7 +676,6 @@ __global__ void __launch_bounds__(NT, 2)
                             const int q = ql[qt + qq], m = cnt[q];
                             if (m > cap - TC || (tau[q] == FLT_MAX && m >= k)) tighten(q);
                         }
-                        __syncthreads();
                     }
                     for (int qq = warp; qq < nqt; qq += NW) {  // after the cell: those past B
                         const int q = ql[qt + qq];
