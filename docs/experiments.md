@@ -313,6 +313,22 @@ CAGRA spends nearly all of its time building its graph on this slice; graph degr
 in the job's 40 minutes. At 0.95 eca g5 is about 3.5x faster than the fastest cuVS method (IVF-Flat, interpolated),
 at 0.99 about 4x; NN-descent about 10x slower than eca at 0.99. g12: about 4.5x IVF-Flat at 0.95, 5x at 0.99.
 
+### One H100 (2026-12-08, `job-tall.sh`, job 55132512, snap/o2a = 75214da, all architectures)
+
+gpu partition, one H100 80GB HBM3 (SXM5, 132 SMs; 264 blocks of the search) and 16 cores of a Xeon Platinum 8462Y+
+(Sapphire Rapids; the CPU's budget, its search for the comparison: the v4 build, 16 threads). k 15, recall 0.95.
+
+| data | index s | plan s (with budget) | cells s | search s | out s | GPU part s | total s | recall | CPU search s | same as CPU |
+|---|---|---|---|---|---|---|---|---|---|---|
+| t10m (10.0M) | 0.51 | 0.61 | 0.051 | 0.953 | 0.086 | 1.22 | 1.82 | 0.9496 | 12.1 | yes |
+| all of Tahoe (95.6M) | 4.36 | 7.11 | 2.71 | 29.2 | 2.64 | 32.7 | 39.8 | 0.9494 | 376.9 | yes |
+
+All of Tahoe: C 186,555 cells, M 512, R 72,128; own pairs 0.748; the index's upload 2.75 s (21 GB from pageable
+memory), the budget on the CPU 2.74 s. The search is 9.7x the dev A30 slice's on t10m (132 SMs against 14). Against the
+CPU: 9.5x the 16 Sapphire Rapids cores of the same node, 7.9x the 314 s of 24 EPYC 8224P cores (0.0.3, S9). Peak
+host memory of the process 52 GB (X, the GPU's and the CPU's results); the device memory was not measured (X and the
+residuals 21.4 GB each, by the sizes).
+
 ### Wheels with the GPU search (2026-12-08, `wheels-try.n5LW`, `relcheck.sh`, `cpucheck.sh`)
 
 `tools/build-wheels.sh` of 75214da with CUDA 12.8 (one object, every architecture 70 to 90, per kind), 8 to 9 minutes

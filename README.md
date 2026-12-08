@@ -48,12 +48,13 @@ the (first) GPU, the row budget from them on the CPU, then the rows are searched
 - Volta (sm_70) and newer; on Ampere (sm_80) and newer on the tensor cores in TF32 (`ECA_NEIGHBORS_CUDA_TF32=0`
   turns that off: the same result, slower). The CUDA runtime is linked in: only the driver is needed.
 - Device memory: X and the rows' differences from their cells' centres, each rows x dimensions (rounded up to 8) x
-  4 bytes, plus buffers: all of Tahoe-100M (95.6M x 50) needs about 43 GB on each device.
+  4 bytes, plus buffers: all of Tahoe-100M (95.6M x 50) needs about 43 GB on each device (it ran on an 80 GB H100).
 - The exact search (`approx=False`) and `knn_counts` run on the CPU only.
 - Speed, Tahoe subsets, 50 PCs, k 15, recall 0.95, end to end (index, calibration, search, results back): 1.07M
   rows 0.69 s on a quarter of an A30 (a MIG slice of 14 SMs; 0.96 s at recall 0.99) against 3.1 s on 4 Zen 3
   cores; 10.0M rows 12.2 s against 76.5 s. On the same slice cuVS 26.10 took 8.9 s for recall 0.985 with IVF-Flat
-  and 22 s for 0.979 with NN-descent (1.07M rows; docs/experiments.md).
+  and 22 s for 0.979 with NN-descent (1.07M rows; docs/experiments.md). On one H100: 10.0M rows 1.8 s; all of
+  Tahoe-100M (95.6M rows) 39.8 s against 377 s on 16 Sapphire Rapids cores of the same node (314 s on 24 Zen 4).
 
 Install: `pip install eca-neighbors`. PyPI has wheels for Linux on x86-64, CPython 3.10 to 3.13, glibc 2.17 or newer
 (CentOS 7 included: 0.0.2 checked there 2026-12-06, the same neighbours as scipy's cKDTree; numpy 2.3 and later have
