@@ -283,10 +283,13 @@ def test_device_checked():
 
 
 @pytest.mark.skipif(not _gpu_ok(), reason="built without CUDA, or no CUDA device")
-def test_gpu_same_as_cpu():
+@pytest.mark.parametrize("tf32", ["1", "0"])
+def test_gpu_same_as_cpu(tf32, monkeypatch):
     """device="cuda": the approximate search's result of the CPU, bit for bit: blobs with duplicates and ties, several
     cell sizes and targets, both output types; 2,000 copies of one row (the candidate buffer's last resort); an input
-    too small for the approximate search (the exact search, on the CPU)."""
+    too small for the approximate search (the exact search, on the CPU). With the tensor cores where there are and
+    without."""
+    monkeypatch.setenv("ECA_NEIGHBORS_CUDA_TF32", tf32)
     from eca_neighbors import _core, _gpu
 
     X = blobs(20000, 10, seed=5, dup=300)
@@ -308,6 +311,11 @@ def test_gpu_same_as_cpu():
     for k in (10, 100):
         want = knn(Y, k, cell=64, approx=True, recall=0.95)
         got = knn(Y, k, cell=64, approx=True, recall=0.95, device="cuda")
+        assert np.array_equal(got[0], want[0]) and np.array_equal(got[1], want[1]), k
+    Z = blobs(12000, 37, seed=7, dup=200) + np.float32(40)  # several tile steps; far from the origin
+    for k, recall in ((15, 0.95), (7, 0.99)):
+        want = knn(Z, k, cell=128, approx=True, recall=recall)
+        got = knn(Z, k, cell=128, approx=True, recall=recall, device="cuda")
         assert np.array_equal(got[0], want[0]) and np.array_equal(got[1], want[1]), k
     small = blobs(300, 5)
     assert np.array_equal(knn(small, 5, approx=True, device="cuda")[0], knn(small, 5)[0])

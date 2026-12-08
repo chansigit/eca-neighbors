@@ -22,7 +22,7 @@ cdef extern from *:
                    const float *cen, const int32_t *nbr, int M, int64_t R, int threads, int64_t *idx64,
                    double *dist64, int32_t *idx32, float *dist32, int64_t *stats, char *err, int errlen) nogil
 
-NSTATS = 12
+NSTATS = 13
 
 
 def device_count():
