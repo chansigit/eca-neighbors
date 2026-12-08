@@ -14,13 +14,15 @@ cdef extern from *:
     #include <stdint.h>
     extern "C" int eng_device_count(void);
     extern "C" int eng_search(const float *X, int64_t n, int d, int k, const int32_t *qid, const int32_t *co, int C,
-                              const float *cen, const int32_t *nbr, int M, int64_t R, int threads, int64_t *idx64,
-                              double *dist64, int32_t *idx32, float *dist32, int64_t *stats, char *err, int errlen);
+                              const float *cen, const int32_t *nbr, int M, int64_t R, int threads, const int *devs,
+                              int ndev, int64_t *idx64, double *dist64, int32_t *idx32, float *dist32, int64_t *stats,
+                              char *err, int errlen);
     """
     int eng_device_count() nogil
     int eng_search(const float *X, int64_t n, int d, int k, const int32_t *qid, const int32_t *co, int C,
-                   const float *cen, const int32_t *nbr, int M, int64_t R, int threads, int64_t *idx64,
-                   double *dist64, int32_t *idx32, float *dist32, int64_t *stats, char *err, int errlen) nogil
+                   const float *cen, const int32_t *nbr, int M, int64_t R, int threads, const int *devs, int ndev,
+                   int64_t *idx64, double *dist64, int32_t *idx32, float *dist32, int64_t *stats, char *err,
+                   int errlen) nogil
 
 NSTATS = 13
 
@@ -31,11 +33,15 @@ def device_count():
 
 
 def search(const float[:, ::1] X, int k, const int32_t[::1] qid, const int32_t[::1] co, const float[:, ::1] cen,
-           const int32_t[:, ::1] nbr, int64_t R, int threads, bint compact=False):
-    """(indices, distances, stats int64[NSTATS]) of the approximate search on the current device; see eng_search."""
+           const int32_t[:, ::1] nbr, int64_t R, int threads, bint compact=False, devices=()):
+    """(indices, distances, stats int64[NSTATS]) of the approximate search on the devices (empty: the current one);
+    see eng_search."""
     cdef int64_t n = X.shape[0]
     cdef int d = X.shape[1], C = cen.shape[0], M = nbr.shape[1], ret
     cdef char err[512]
+    dv = np.ascontiguousarray(list(devices) or [0], dtype=np.intc)
+    cdef int[::1] dvv = dv
+    cdef int ndev = len(devices)
     idx = np.empty((n, k), dtype=np.int32 if compact else np.int64)
     dist = np.empty((n, k), dtype=np.float32 if compact else np.float64)
     stats = np.zeros(NSTATS, dtype=np.int64)
@@ -59,8 +65,8 @@ def search(const float[:, ::1] X, int k, const int32_t[::1] qid, const int32_t[:
         pi64 = &i64[0, 0]
         pd64 = &d64[0, 0]
     with nogil:
-        ret = eng_search(&X[0, 0], n, d, k, &qid[0], &co[0], C, &cen[0, 0], &nbr[0, 0], M, R, threads, pi64, pd64,
-                         pi32, pd32, &s[0], err, 512)
+        ret = eng_search(&X[0, 0], n, d, k, &qid[0], &co[0], C, &cen[0, 0], &nbr[0, 0], M, R, threads, &dvv[0], ndev,
+                         pi64, pd64, pi32, pd32, &s[0], err, 512)
     if ret:
         raise RuntimeError(err.decode(errors="replace"))
     return idx, dist, stats

@@ -20,10 +20,12 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -42,6 +44,7 @@ constexpr int NW = NT / 32;
 constexpr int DK2 = 16;      // on the tensor cores: dimensions per step of a tile (two of their steps of 8)
 constexpr int SA = DK2 + 4;  // and the row stride of the staged tiles (no bank conflicts reading the fragments)
 constexpr unsigned FULL = 0xffffffffu;
+constexpr int ENG_NSTATS = 13;
 
 __device__ __forceinline__ uint32_t tf32(float x) {  // rounded to TF32 (10 bits of mantissa), to nearest
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -93,18 +96,18 @@ __global__ void k_inverse(const int32_t *qid, int64_t n, int32_t *pos) {
 }
 
 // rows i0 .. i0 + m of X (Xc) to their sorted positions in Xs
-__global__ void k_scatter(const float *Xc, int64_t i0, int64_t m, int d, const int32_t *pos, float *Xs) {
+__global__ void k_scatter(const float *Xc, int64_t i0, int64_t m, int d, int dp, const int32_t *pos, float *Xs) {
     const int64_t tot = m * d;
     for (int64_t e = blockIdx.x * (int64_t)blockDim.x + threadIdx.x; e < tot; e += (int64_t)gridDim.x * blockDim.x) {
         const int64_t i = e / d;
-        Xs[(int64_t)pos[i0 + i] * d + (e - i * d)] = Xc[e];
+        Xs[(int64_t)pos[i0 + i] * dp + (e - i * d)] = Xc[e];
     }
 }
 
 // squared norms summed in double, rounded to float (en_norm)
-__global__ void k_norms(const float *A, int64_t m, int d, float *out) {
+__global__ void k_norms(const float *A, int64_t m, int d, int dp, float *out) {
     for (int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x; i < m; i += (int64_t)gridDim.x * blockDim.x) {
-        const float *x = A + i * d;
+        const float *x = A + i * dp;
         double s = 0;
         for (int t = 0; t < d; t++) {
             const double v = x[t];
@@ -120,6 +123,15 @@ __device__ __forceinline__ T wsum(T v) {
     return v;
 }
 
+__device__ __forceinline__ int wsum(int v) {  // one instruction on compute capability 8.0 and later
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return __reduce_add_sync(FULL, v);
+#else
+    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(FULL, v, o);
+    return v;
+#endif
+}
+
 // Each row's cells as en_search chooses them: one bit per candidate cell j of the row's cell c (j 0: c, j > 0:
 // nbr[c M + j - 1]), W words a row (rows from pbase), for the groups g0 .. g1. A block per group, a warp per row. The
 // bound: en_bounds' operations (the dot product a chain of fused multiply-adds in dimension order, then (|c|^2 +
@@ -129,7 +141,7 @@ __device__ __forceinline__ T wsum(T v) {
 // the cells at F those up to cell I, found the same way when there are several.
 __global__ void k_cells(const float *__restrict__ Xs, const float *__restrict__ QN, const float *__restrict__ cen,
                         const float *__restrict__ CN, const int32_t *__restrict__ co, const int32_t *__restrict__ nbr,
-                        int d, int M, int64_t R, double mc, const int4 *__restrict__ grp, int g0, int g1, int64_t pbase,
+                        int d, int dp, int M, int64_t R, double mc, const int4 *__restrict__ grp, int g0, int g1, int64_t pbase,
                         int W, uint32_t *__restrict__ sel, unsigned long long *__restrict__ stat) {
     extern __shared__ __align__(16) unsigned char sh[];
     const int nc = M + 1, lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
@@ -146,13 +158,20 @@ __global__ void k_cells(const float *__restrict__ Xs, const float *__restrict__ 
         }
         __syncthreads();
         for (int p = G.y + warp; p < G.z; p += nw) {
-            const float *q = Xs + (int64_t)p * d;
+            const float *q = Xs + (int64_t)p * dp;
             const float nq = QN[p];
             for (int j = lane; j < nc; j += 32) {
                 const int b = cl[j];
-                const float *y = cen + (int64_t)b * d;
-                float a = 0.f;
-                for (int t = 0; t < d; t++) a = __fmaf_rn(q[t], y[t], a);
+                const float *y = cen + (int64_t)b * dp;
+                float a = 0.f;  // en_bounds' order: t = 0 .. d - 1, by float4 loads (rows padded to dp, 16-byte aligned)
+                for (int t = 0; t < d >> 2; t++) {
+                    const float4 x4 = ((const float4 *)q)[t], y4 = ((const float4 *)y)[t];
+                    a = __fmaf_rn(x4.x, y4.x, a);
+                    a = __fmaf_rn(x4.y, y4.y, a);
+                    a = __fmaf_rn(x4.z, y4.z, a);
+                    a = __fmaf_rn(x4.w, y4.w, a);
+                }
+                for (int t = d & ~3; t < d; t++) a = __fmaf_rn(q[t], y[t], a);
                 const float cb = CN[b];
                 const float w = __fmaf_rn(-2.f, a, __fadd_rn(cb, nq));
                 const double lo = __dsub_rn((double)w, __dmul_rn(mc, __dadd_rn((double)nq, (double)cb)));
@@ -201,18 +220,61 @@ __device__ __forceinline__ uint32_t okey(float f) {  // a float's bits as an uns
     return u & 0x80000000u ? ~u : u | 0x80000000u;
 }
 
-// the r-th smallest (0-based) of the m keys S (r < m), as the float; the same in every lane of the warp. Bit by bit:
-// the smallest key with more than r keys up to it.
-__device__ float kth(const uint32_t *S, int m, int r) {
-    const int lane = threadIdx.x & 31;
-    uint32_t K = 0;
-    for (int bit = 31; bit >= 0; bit--) {
+__device__ __forceinline__ uint32_t wmin(uint32_t v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return __reduce_min_sync(FULL, v);
+#else
+    for (int o = 16; o; o >>= 1) v = min(v, __shfl_xor_sync(FULL, v, o));
+    return v;
+#endif
+}
+
+__device__ __forceinline__ uint32_t wmax(uint32_t v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return __reduce_max_sync(FULL, v);
+#else
+    for (int o = 16; o; o >>= 1) v = max(v, __shfl_xor_sync(FULL, v, o));
+    return v;
+#endif
+}
+
+constexpr int KR = 12;        // keys per lane kept in registers by kth (m up to 384)
+constexpr int KTH_BITS = 10;  // kth's rounds: any bound above the exact one is valid; this one is within about 2^-7
+
+// a bound on the r-th smallest (0-based) of U[0..m) (r < m) from above: the same in every lane of the warp. Bit by bit
+// on their okey()s, below the bits the smallest and the largest share, for up to `rounds` bits: the smallest key with
+// more than r keys up to it, its bits below those set (the exact value when the bits run out first; within about
+// 2^-(rounds - 3) of it otherwise).
+__device__ float kth(const float *U, int m, int r, int rounds) {
+    const int lane = threadIdx.x & 31, nv = (m - lane + 31) / 32;  // this lane's: U[lane + 32 i], i < nv
+    uint32_t v[KR], lo = 0xffffffffu, hi = 0;
+#pragma unroll
+    for (int i = 0; i < KR; i++)
+        if (i < nv) {
+            v[i] = okey(U[lane + 32 * i]);
+            lo = min(lo, v[i]);
+            hi = max(hi, v[i]);
+        }
+    for (int e = lane + 32 * KR; e < m; e += 32) {
+        lo = min(lo, okey(U[e]));
+        hi = max(hi, okey(U[e]));
+    }
+    lo = wmin(lo);
+    hi = wmax(hi);
+    if (lo == hi) return __uint_as_float(lo & 0x80000000u ? lo ^ 0x80000000u : ~lo);
+    const int top = 31 - __clz(lo ^ hi), stop = max(0, top + 1 - rounds);  // top: the highest bit where they differ
+    uint32_t K = top == 31 ? 0 : lo & ~((2u << top) - 1);
+    for (int bit = top; bit >= stop; bit--) {
         const uint32_t T = K | ((1u << bit) - 1);
         int h = 0;
-        for (int e = lane; e < m; e += 32) h += S[e] <= T;
+#pragma unroll
+        for (int i = 0; i < KR; i++) h += i < nv && v[i] <= T;
+        for (int e = lane + 32 * KR; e < m; e += 32) h += okey(U[e]) <= T;
         if (wsum(h) <= r) K |= 1u << bit;
     }
-    return __uint_as_float(K & 0x80000000u ? K ^ 0x80000000u : ~K);
+    K |= (1u << stop) - 1;
+    const float f = __uint_as_float(K & 0x80000000u ? K ^ 0x80000000u : ~K);
+    return fminf(f, __uint_as_float(hi & 0x80000000u ? hi ^ 0x80000000u : ~hi));  // never past the largest (nor NaN)
 }
 
 // the candidates with lower bound <= t moved to the front, in order; returns their number
@@ -265,10 +327,10 @@ __device__ __forceinline__ float fdown(double x) {  // en_down
 // en_tighten's last resort: the k nearest of the m candidates by (double distance, row) to the front, their bounds
 // the distance rounded outwards; returns the k-th's upper bound. dd, id: 2 cap of scratch.
 __device__ float nearest_k(float *U, float *L, int32_t *P, double *dd, int32_t *id, int m, int k, int cap,
-                           const float *Xs, const int32_t *qid, const float *x, int d) {
+                           const float *Xs, const int32_t *qid, const float *x, int d, int dp) {
     const int lane = threadIdx.x & 31;
     for (int e = lane; e < m; e += 32) {
-        dd[e] = d64(x, Xs + (int64_t)P[e] * d, d);
+        dd[e] = d64(x, Xs + (int64_t)P[e] * dp, d);
         id[e] = qid[P[e]];
     }
     __syncwarp();
@@ -310,7 +372,7 @@ template <bool TF>
 __global__ void __launch_bounds__(NT, 2)
     k_search(const float *__restrict__ Xs, const float *__restrict__ QN, const float *__restrict__ cen,
              const int32_t *__restrict__ qid, const int32_t *__restrict__ co, const int32_t *__restrict__ nbr, int d,
-             int M, int k, int B, int cap, float mcf, const int4 *__restrict__ grp, int g0, int g1, int64_t pbase,
+             int dp, int M, int k, int B, int cap, float mcf, const int4 *__restrict__ grp, int g0, int g1, int64_t pbase,
              int W, const uint32_t *__restrict__ sel, int *next, float *bu, float *bl, int32_t *bp, double *bd,
              int32_t *bi, int32_t *oid, double *odist, unsigned long long *stat, int *fail) {
     // the staged tiles. float32: by dimension, Qs[2][DK][TQ + 4] and Cs[2][DK][TC + 4] (+ 4: no bank conflicts when
@@ -327,13 +389,34 @@ __global__ void __launch_bounds__(NT, 2)
     extern __shared__ __align__(16) unsigned char dsh[];
     uint32_t *um = (uint32_t *)dsh;  // W words: the union of the group's rows' cells
     float *qn = (float *)(um + W), *tau = qn + QG;
-    int *cnt = (int *)(tau + QG), *ql = cnt + QG;                   // ql: the rows that chose the cell
-    uint32_t *S = (uint32_t *)(ql + QG) + (size_t)(threadIdx.x >> 5) * cap;  // per warp: a buffer's upper bounds (okey)
+    int *cnt = (int *)(tau + QG), *ql = cnt + QG;  // ql: the rows that chose the cell
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, tx = tid & 15, ty = tid >> 4;
     const int64_t slot = (int64_t)blockIdx.x * QG, wslot = ((int64_t)blockIdx.x * NW + warp) * 2 * cap;
     double *dd = bd + wslot;
     int32_t *id = bi + wslot;
     unsigned long long npairs = 0, nown = 0, nkept = 0, ntight = 0, nlast = 0;
+    int p0 = 0;  // the group's first row
+    // row q's buffer (the warp's): tau the k-th smallest upper bound, the candidates beyond it out, en_tighten's last
+    // resort when too many stay
+    auto tighten = [&](int q) {
+        int m = cnt[q];
+        const int64_t o = (slot + q) * cap;
+        float *U = bu + o, *L = bl + o;
+        int32_t *P = bp + o;
+        float t = kth(U, m, k - 1, KTH_BITS);
+        m = compact(U, L, P, m, t);
+        if (m > B - 32) {
+            t = nearest_k(U, L, P, dd, id, m, k, cap, Xs, qid, Xs + (int64_t)(p0 + q) * dp, d, dp);
+            m = k;
+            if (!lane) nlast++;
+        }
+        if (!lane) {
+            ntight++;
+            cnt[q] = m;
+            tau[q] = t;
+        }
+        __syncwarp();
+    };
     for (;;) {
         __syncthreads();  // the previous group is done with the shared state
         if (!tid) gsh = atomicAdd(next, 1);
@@ -341,7 +424,8 @@ __global__ void __launch_bounds__(NT, 2)
         const int g = g0 + gsh;
         if (g >= g1) break;
         const int4 G = grp[g];
-        const int c = G.x, p0 = G.y, nq = G.z - G.y;
+        const int c = G.x, nq = G.z - G.y;
+        p0 = G.y;
         for (int q = tid; q < nq; q += NT) {
             qn[q] = QN[p0 + q];
             tau[q] = FLT_MAX;
@@ -393,11 +477,11 @@ __global__ void __launch_bounds__(NT, 2)
                             auto load = [&](int t0) {
                                 for (int r = 0; r < 2; r++) {
                                     const int e = tid + NT * r, q = e / DK, t = t0 + e % DK;
-                                    rq[r] = q < nqt && t < d ? Xs[(int64_t)(p0 + ql[qt + q]) * d + t] : 0.f;
+                                    rq[r] = q < nqt && t < d ? Xs[(int64_t)(p0 + ql[qt + q]) * dp + t] : 0.f;
                                 }
                                 for (int r = 0; r < 4; r++) {
                                     const int e = tid + NT * r, cc = e / DK, t = t0 + e % DK;
-                                    rc[r] = cc < nt && t < d ? Xs[(int64_t)(s0 + cc) * d + t] : 0.f;
+                                    rc[r] = cc < nt && t < d ? Xs[(int64_t)(s0 + cc) * dp + t] : 0.f;
                                 }
                             };
                             auto store = [&](int buf) {
@@ -447,41 +531,50 @@ __global__ void __launch_bounds__(NT, 2)
                                 }
                             }
                         } else {
-                            // staging: dimension kk of rows r0 + 16 i, minus the centre of the cell searched; each
-                            // thread sums its part of the rows' squared norms
-                            constexpr int RS = NT / DK2, NA = TQ / RS, NB = TC / RS;
-                            const int kk = tid % DK2, r0 = tid / DK2;
-                            const float *cb = cen + (int64_t)b * d;
-                            float ra[NA], rb[NB], ua[NA], ub[NB];
+                            // staging: dimensions kq .. kq + 3 (a float4; rows and centres are padded to dp, a
+                            // multiple of 8, with zeros) of rows r0 + 64 i, minus the centre of the cell searched;
+                            // each thread sums its part of the rows' squared norms
+                            constexpr int Q4 = DK2 / 4, RS = NT / Q4, NA = TQ / RS, NB = TC / RS;
+                            const int kq = tid % Q4 * 4, r0 = tid / Q4;
+                            const float *cb = cen + (int64_t)b * dp;
+                            const float4 z4 = make_float4(0.f, 0.f, 0.f, 0.f);
+                            float4 ra[NA], rb[NB];
+                            float ua[NA], ub[NB];
 #pragma unroll
                             for (int i = 0; i < NA; i++) ua[i] = 0.f;
 #pragma unroll
                             for (int i = 0; i < NB; i++) ub[i] = 0.f;
+                            auto sub = [](float4 x, float4 c) {
+                                return make_float4(__fsub_rn(x.x, c.x), __fsub_rn(x.y, c.y), __fsub_rn(x.z, c.z),
+                                                   __fsub_rn(x.w, c.w));
+                            };
                             auto load = [&](int t0) {
-                                const int t = t0 + kk;
-                                const float cv = t < d ? cb[t] : 0.f;
+                                const int t = t0 + kq;
+                                const bool in = t < dp;
+                                const float4 cv = in ? *(const float4 *)(cb + t) : z4;
 #pragma unroll
                                 for (int i = 0; i < NA; i++) {
                                     const int r = r0 + RS * i;
-                                    ra[i] = r < nqt && t < d ? __fsub_rn(Xs[(int64_t)(p0 + ql[qt + r]) * d + t], cv) : 0.f;
+                                    ra[i] = r < nqt && in ? sub(*(const float4 *)(Xs + (int64_t)(p0 + ql[qt + r]) * dp + t), cv) : z4;
                                 }
 #pragma unroll
                                 for (int i = 0; i < NB; i++) {
                                     const int r = r0 + RS * i;
-                                    rb[i] = r < nt && t < d ? __fsub_rn(Xs[(int64_t)(s0 + r) * d + t], cv) : 0.f;
+                                    rb[i] = r < nt && in ? sub(*(const float4 *)(Xs + (int64_t)(s0 + r) * dp + t), cv) : z4;
                                 }
+                            };
+                            auto put = [](uint32_t *a, float4 v, float &nrm) {
+                                nrm = __fmaf_rn(v.x, v.x, nrm);
+                                nrm = __fmaf_rn(v.y, v.y, nrm);
+                                nrm = __fmaf_rn(v.z, v.z, nrm);
+                                nrm = __fmaf_rn(v.w, v.w, nrm);
+                                *(uint4 *)a = make_uint4(tf32(v.x), tf32(v.y), tf32(v.z), tf32(v.w));
                             };
                             auto store = [&](int buf) {
 #pragma unroll
-                                for (int i = 0; i < NA; i++) {
-                                    ua[i] = __fmaf_rn(ra[i], ra[i], ua[i]);
-                                    As[buf][r0 + RS * i][kk] = tf32(ra[i]);
-                                }
+                                for (int i = 0; i < NA; i++) put(As[buf][r0 + RS * i] + kq, ra[i], ua[i]);
 #pragma unroll
-                                for (int i = 0; i < NB; i++) {
-                                    ub[i] = __fmaf_rn(rb[i], rb[i], ub[i]);
-                                    Bs[buf][r0 + RS * i][kk] = tf32(rb[i]);
-                                }
+                                for (int i = 0; i < NB; i++) put(Bs[buf][r0 + RS * i] + kq, rb[i], ub[i]);
                             };
                             // warp (wm, wn): rows wm 32 .., candidates wn 32 ..; fragment rows g, columns t4
                             const int wm = warp >> 2, wn = warp & 3, g = lane >> 2, t4 = lane & 3;
@@ -521,13 +614,13 @@ __global__ void __launch_bounds__(NT, 2)
                                 __syncthreads();
                             }
 #pragma unroll
-                            for (int o = DK2 / 2; o; o >>= 1) {
+                            for (int o = Q4 / 2; o; o >>= 1) {
 #pragma unroll
                                 for (int i = 0; i < NA; i++) ua[i] += __shfl_xor_sync(FULL, ua[i], o);
 #pragma unroll
                                 for (int i = 0; i < NB; i++) ub[i] += __shfl_xor_sync(FULL, ub[i], o);
                             }
-                            if (!kk) {
+                            if (!kq) {
 #pragma unroll
                                 for (int i = 0; i < NA; i++) qnrm[r0 + RS * i] = ua[i];
 #pragma unroll
@@ -558,31 +651,17 @@ __global__ void __launch_bounds__(NT, 2)
                             nown += (unsigned long long)nqt * nt;
                         }
                         __syncthreads();
-                        for (int qq = warp; qq < nqt; qq += NW) {
-                            const int q = ql[qt + qq];
-                            int m = cnt[q];
-                            if (!(m > B || (tau[q] == FLT_MAX && m >= k))) continue;
-                            const int64_t o = (slot + q) * cap;
-                            float *U = bu + o, *L = bl + o;
-                            int32_t *P = bp + o;
-                            for (int e = lane; e < m; e += 32) S[e] = okey(U[e]);
-                            __syncwarp();
-                            float t = kth(S, m, k - 1);
-                            m = compact(U, L, P, m, t);
-                            if (m > B - 32) {
-                                t = nearest_k(U, L, P, dd, id, m, k, cap, Xs, qid, Xs + (int64_t)(p0 + q) * d, d);
-                                m = k;
-                                if (!lane) nlast++;
-                            }
-                            if (!lane) {
-                                ntight++;
-                                cnt[q] = m;
-                                tau[q] = t;
-                            }
-                            __syncwarp();
+                        for (int qq = warp; qq < nqt; qq += NW) {  // the buffers that must make room, the first
+                            const int q = ql[qt + qq], m = cnt[q];
+                            if (m > cap - TC || (tau[q] == FLT_MAX && m >= k)) tighten(q);
                         }
                         __syncthreads();
                     }
+                    for (int qq = warp; qq < nqt; qq += NW) {  // after the cell: those past B
+                        const int q = ql[qt + qq];
+                        if (cnt[q] > B) tighten(q);
+                    }
+                    __syncthreads();
                 }
             }
         }
@@ -595,12 +674,10 @@ __global__ void __launch_bounds__(NT, 2)
             const int64_t o = (slot + q) * cap, row = p0 + q - pbase;
             float *U = bu + o, *L = bl + o;
             int32_t *P = bp + o;
-            for (int e = lane; e < m; e += 32) S[e] = okey(U[e]);
-            __syncwarp();
-            m = compact(U, L, P, m, kth(S, m, k - 1));
-            const float *x = Xs + (int64_t)(p0 + q) * d;
+            m = compact(U, L, P, m, kth(U, m, k - 1, KTH_BITS));
+            const float *x = Xs + (int64_t)(p0 + q) * dp;
             for (int e = lane; e < m; e += 32) {
-                dd[e] = d64(x, Xs + (int64_t)P[e] * d, d);
+                dd[e] = d64(x, Xs + (int64_t)P[e] * dp, d);
                 id[e] = qid[P[e]];
             }
             __syncwarp();
@@ -631,42 +708,35 @@ int64_t ns_since(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t).count();
 }
 
-// stats (ENG_NSTATS): [0] ns upload and sort, [1] ns cells (k_cells), [2] ns search (k_search), [3] ns results to
-// the host, [4] rows of the rows' own cells (summed), [5] pairs computed, [6] pairs of a row's own cells, [7]
-// candidates kept, [8] tightenings, [9] last resorts, [10] groups, [11] blocks, [12] 1 on the tensor cores
-void search(const float *X, int64_t n, int d, int k, const int32_t *qid, const int32_t *co, int C, const float *cen,
-            const int32_t *nbr, int M, int64_t R, int threads, int64_t *idx64, double *dist64, int32_t *idx32,
-            float *dist32, int64_t *st) {
+// The search of the groups ga .. gb on device dev (-1: the current one), see search(); stats as there.
+void run(int dev, const std::vector<int4> &grp, int ga, int gb, const float *X, int64_t n, int d, int k,
+         const int32_t *qid, const int32_t *co, int C, const float *cen, const int32_t *nbr, int M, int64_t R,
+         int threads, int64_t *idx64, double *dist64, int32_t *idx32, float *dist32, int64_t *st) {
     auto t0 = std::chrono::steady_clock::now();
-    int dev = 0;
+    if (dev >= 0) CK(cudaSetDevice(dev));
     CK(cudaGetDevice(&dev));
     cudaDeviceProp pr;
     CK(cudaGetDeviceProperties(&pr, dev));
-    const int nc = M + 1, W = (nc + 31) / 32, B = ((2 * (k + 1) + 64) + 15) / 16 * 16, cap = B + TC;
+    // B: the buffer's size after which it is tightened at the end of a cell; it may grow by up to two tiles first
+    const int nc = M + 1, W = (nc + 31) / 32, B = ((2 * (k + 1) + 64) + 15) / 16 * 16, cap = B + 2 * TC;
     const double mc = (4.0 * d + 8.0) * std::ldexp(1.0, -24);
     // k_cells: a warp's bounds and the cells in shared memory
     const size_t cell_sh = 8 * (size_t)nc;
     if (cell_sh + 4 * (size_t)nc > 48 * 1024)
         throw std::runtime_error("eca-neighbors CUDA: more neighbour cells than the GPU search takes (4,095)");
     const int nw1 = (int)std::min<size_t>(8, (48 * 1024 - cell_sh) / (4 * (size_t)nc));
-    const size_t search_sh = 4 * (size_t)W + 16 * (size_t)QG + 4 * (size_t)NW * cap;
-    if (search_sh > 32 * 1024) throw std::runtime_error("eca-neighbors CUDA: k too large for the GPU search");
+    const size_t search_sh = 4 * (size_t)W + 16 * (size_t)QG;
 
-    // the groups: each cell's rows in parts of at most QG, of even size
-    std::vector<int4> grp;
-    for (int c = 0; c < C; c++) {
-        const int a = co[c], m = co[c + 1] - a, parts = (m + QG - 1) / QG;
-        for (int j = 0; j < parts; j++)
-            grp.push_back(make_int4(c, a + (int)((int64_t)m * j / parts), a + (int)((int64_t)m * (j + 1) / parts), 0));
-    }
     const int G = (int)grp.size();
-
-    Dev<float> Xs((size_t)n * d), QN(n), cend((size_t)C * d), CN(C);
+    const int dp = (d + 7) / 8 * 8;  // rows and centres padded with zeros: aligned, read 4 floats at a time
+    Dev<float> Xs((size_t)n * dp), QN(n), cend((size_t)C * dp), CN(C);
+    CK(cudaMemset(Xs.p, 0, (size_t)n * dp * sizeof(float)));
+    CK(cudaMemset(cend.p, 0, (size_t)C * dp * sizeof(float)));
     Dev<int32_t> qidd(n), cod(C + 1), nbrd((size_t)C * M);
     Dev<int4> grpd(G);
     up(qidd.p, qid, n);
     up(cod.p, co, C + 1);
-    up(cend.p, cen, (size_t)C * d);
+    CK(cudaMemcpy2D(cend.p, dp * sizeof(float), cen, d * sizeof(float), d * sizeof(float), C, cudaMemcpyHostToDevice));
     up(nbrd.p, nbr, (size_t)C * M);
     up(grpd.p, grp.data(), G);
     const int nb = pr.multiProcessorCount * 8;
@@ -678,13 +748,13 @@ void search(const float *X, int64_t n, int d, int k, const int32_t *qid, const i
         for (int64_t i0 = 0; i0 < n; i0 += ch) {
             const int64_t m = std::min(ch, n - i0);
             up(stage.p, X + i0 * d, (size_t)m * d);
-            k_scatter<<<nb, 256>>>(stage.p, i0, m, d, pos.p, Xs.p);
+            k_scatter<<<nb, 256>>>(stage.p, i0, m, d, dp, pos.p, Xs.p);
         }
         CK(cudaGetLastError());
         CK(cudaDeviceSynchronize());
     }
-    k_norms<<<nb, 256>>>(Xs.p, n, d, QN.p);
-    k_norms<<<nb, 256>>>(cend.p, C, d, CN.p);
+    k_norms<<<nb, 256>>>(Xs.p, n, d, dp, QN.p);
+    k_norms<<<nb, 256>>>(cend.p, C, d, dp, CN.p);
     CK(cudaGetLastError());
     CK(cudaDeviceSynchronize());
     st[0] += ns_since(t0);
@@ -703,7 +773,7 @@ void search(const float *X, int64_t n, int d, int k, const int32_t *qid, const i
     CK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)search_sh));
     int bps = 0;
     CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bps, kern, NT, search_sh));
-    const int slots = std::max(1, std::min(G, bps * pr.multiProcessorCount));
+    const int slots = std::max(1, std::min(gb - ga, bps * pr.multiProcessorCount));
     Dev<float> bu((size_t)slots * QG * cap), bl((size_t)slots * QG * cap);
     Dev<int32_t> bp((size_t)slots * QG * cap), bi((size_t)slots * NW * 2 * cap);
     Dev<double> bd((size_t)slots * NW * 2 * cap);
@@ -718,20 +788,20 @@ void search(const float *X, int64_t n, int d, int k, const int32_t *qid, const i
     Dev<int> next(1), fail(1);
     CK(cudaMemset(stat.p, 0, 8 * sizeof(unsigned long long)));
     CK(cudaMemset(fail.p, 0, sizeof(int)));
-    for (int g0 = 0; g0 < G;) {
+    for (int g0 = ga; g0 < gb;) {
         int g1 = g0 + 1;
-        while (g1 < G && grp[g1].z - grp[g0].y <= brows) g1++;
+        while (g1 < gb && grp[g1].z - grp[g0].y <= brows) g1++;
         const int64_t pbase = grp[g0].y, rows = grp[g1 - 1].z - pbase;
         auto t1 = std::chrono::steady_clock::now();
         k_cells<<<std::min(g1 - g0, pr.multiProcessorCount * 16), 32 * nw1, (size_t)nw1 * 4 * nc + cell_sh>>>(
-            Xs.p, QN.p, cend.p, CN.p, cod.p, nbrd.p, d, M, R, mc, grpd.p, g0, g1, pbase, W, seld.p, stat.p + 7);
+            Xs.p, QN.p, cend.p, CN.p, cod.p, nbrd.p, d, dp, M, R, mc, grpd.p, g0, g1, pbase, W, seld.p, stat.p + 7);
         CK(cudaGetLastError());
         CK(cudaDeviceSynchronize());
         st[1] += ns_since(t1);
         t1 = std::chrono::steady_clock::now();
         CK(cudaMemset(next.p, 0, sizeof(int)));
         kern<<<std::min(slots, g1 - g0), NT, search_sh>>>(
-            Xs.p, QN.p, cend.p, qidd.p, cod.p, nbrd.p, d, M, k, B, cap, (float)(tf ? mt : mc), grpd.p, g0, g1, pbase,
+            Xs.p, QN.p, cend.p, qidd.p, cod.p, nbrd.p, d, dp, M, k, B, cap, (float)(tf ? mt : mc), grpd.p, g0, g1, pbase,
             W, seld.p, next.p, bu.p, bl.p, bp.p, bd.p, bi.p, oid.p, od.p, stat.p, fail.p);
         CK(cudaGetLastError());
         CK(cudaDeviceSynchronize());
@@ -765,9 +835,61 @@ void search(const float *X, int64_t n, int d, int k, const int32_t *qid, const i
     if (f) throw std::runtime_error("eca-neighbors CUDA: a row had fewer than k candidates");
     st[4] += (int64_t)s[7];
     for (int i = 0; i < 5; i++) st[5 + i] += (int64_t)s[i];
-    st[10] += G;
+    st[10] += gb - ga;
     st[11] += slots;
     st[12] = tf;
+}
+
+// stats (ENG_NSTATS): [0] ns upload and sort, [1] ns cells (k_cells), [2] ns search (k_search), [3] ns results to
+// the host (the slowest device's), [4] rows of the rows' own cells (summed), [5] pairs computed, [6] pairs of a row's
+// own cells, [7] candidates kept, [8] tightenings, [9] last resorts, [10] groups, [11] blocks, [12] 1 on the tensor
+// cores. devs: the devices (ndev 0: the current one); each searches whole groups, those of about n / ndev rows, with
+// all of X: the result does not depend on the devices.
+void search(const float *X, int64_t n, int d, int k, const int32_t *qid, const int32_t *co, int C, const float *cen,
+            const int32_t *nbr, int M, int64_t R, int threads, const int *devs, int ndev, int64_t *idx64,
+            double *dist64, int32_t *idx32, float *dist32, int64_t *st) {
+    // the groups: each cell's rows in parts of at most QG, of even size
+    std::vector<int4> grp;
+    for (int c = 0; c < C; c++) {
+        const int a = co[c], m = co[c + 1] - a, parts = (m + QG - 1) / QG;
+        for (int j = 0; j < parts; j++)
+            grp.push_back(make_int4(c, a + (int)((int64_t)m * j / parts), a + (int)((int64_t)m * (j + 1) / parts), 0));
+    }
+    const int G = (int)grp.size();
+    if (ndev <= 1) {
+        run(ndev ? devs[0] : -1, grp, 0, G, X, n, d, k, qid, co, C, cen, nbr, M, R, threads, idx64, dist64, idx32,
+            dist32, st);
+        return;
+    }
+    std::vector<int> cut(ndev + 1, G);  // device i: groups cut[i] .. cut[i + 1]
+    for (int i = 0, g = 0; i < ndev; i++) {
+        cut[i] = g;
+        while (g < G && grp[g].y < n * (i + 1) / ndev) g++;
+    }
+    std::vector<std::vector<int64_t>> sts(ndev, std::vector<int64_t>(ENG_NSTATS, 0));
+    std::vector<std::string> errs(ndev);
+    std::vector<std::thread> th;
+    const int tpd = std::max(1, threads / ndev);
+    for (int i = 0; i < ndev; i++)
+        th.emplace_back([&, i] {
+            if (cut[i] == cut[i + 1]) return;  // more devices than groups
+            try {
+                run(devs[i], grp, cut[i], cut[i + 1], X, n, d, k, qid, co, C, cen, nbr, M, R, tpd, idx64, dist64,
+                    idx32, dist32, sts[i].data());
+            } catch (const std::exception &e) {
+                errs[i] = std::string(e.what()) + " (device " + std::to_string(devs[i]) + ")";
+            }
+        });
+    for (auto &t : th) t.join();
+    for (auto &e : errs)
+        if (!e.empty()) throw std::runtime_error(e);
+    st[12] = 1;
+    for (int i = 0; i < ndev; i++) {
+        if (cut[i] == cut[i + 1]) continue;
+        for (int j = 0; j < 4; j++) st[j] = std::max(st[j], sts[i][j]);  // times: the slowest device's
+        for (int j = 4; j < 12; j++) st[j] += sts[i][j];
+        st[12] &= sts[i][12];
+    }
 }
 
 }  // namespace
@@ -781,12 +903,14 @@ extern "C" int eng_device_count(void) {
     return n;
 }
 
-// The search on the current device; see search() above. Returns 0, or -1 with the reason in err.
+// The search on the devices devs (ndev 0: the current one); see search() above. Returns 0, or -1 with the reason in
+// err.
 extern "C" int eng_search(const float *X, int64_t n, int d, int k, const int32_t *qid, const int32_t *co, int C,
-                          const float *cen, const int32_t *nbr, int M, int64_t R, int threads, int64_t *idx64,
-                          double *dist64, int32_t *idx32, float *dist32, int64_t *stats, char *err, int errlen) {
+                          const float *cen, const int32_t *nbr, int M, int64_t R, int threads, const int *devs,
+                          int ndev, int64_t *idx64, double *dist64, int32_t *idx32, float *dist32, int64_t *stats,
+                          char *err, int errlen) {
     try {
-        search(X, n, d, k, qid, co, C, cen, nbr, M, R, threads, idx64, dist64, idx32, dist32, stats);
+        search(X, n, d, k, qid, co, C, cen, nbr, M, R, threads, devs, ndev, idx64, dist64, idx32, dist32, stats);
         return 0;
     } catch (const std::exception &e) {
         snprintf(err, errlen, "%s", e.what());

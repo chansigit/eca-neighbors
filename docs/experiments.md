@@ -42,6 +42,19 @@ nested subsets (t1m: 1,067,882 rows, t10m: 10,014,612 rows, 50 PCs).
 | g2 | groups of up to 512 rows; a cell searched by the rows that chose it only | t1m | 0.95 | 0.74 | 1.25 | 0.696 | 2.28 | 3.22 | yes |
 | g2 | | t1m | 0.99 | 0.74 | 1.96 | 0.807 | 2.99 | | |
 | g2 | | t10m | 0.95 | 7.16 | 28.5 | 0.687 | 38.9 | | |
+| g3 | TF32 tensor cores (residuals from the cell's centre) | t1m | 0.95 | 0.74 | 1.10 | 0.696 | 2.14 | 3.22 | yes |
+| g3 | same build, ECA_NEIGHBORS_CUDA_TF32=0 | t1m | 0.95 | 0.75 | 1.24 | 0.696 | 2.28 | | |
+| g3 | | t1m | 0.99 | 0.74 | 1.59 | 0.807 | 2.62 | | |
+| g3 | | t10m | 0.95 | 7.05 | 23.3 | 0.687 | 33.6 | 76.8 | yes |
+| g4 | cells: 31-step search on the bounds' bits | t1m | 0.95 | 0.66 | 1.10 (cells 0.141 -> 0.087) | 0.696 | 1.99 | 3.12 | yes |
+| g4 | | t10m | 0.95 | 6.81 | 23.2 (cells 2.07 -> 1.46) | 0.687 | 33.3 | 76.1 | yes |
+| g5 | kth by a 32-step bit search | t1m | 0.95 | 0.67 | 0.95 | 0.696 | 1.85 | 3.12 | yes |
+| g5 | | t1m | 0.99 | 0.66 | 1.43 | 0.807 | 2.34 | | |
+| g5 | | t10m | 0.95 | 7.21 | 21.8 | 0.687 | 31.8 | 76.1 | yes |
+| g12 | g6 to g12 (next section) | t1m | 0.95 | 0.66 | 0.528 (cells 0.058) | 0.696 | 1.39 | 3.12 | yes |
+| g12 | same build, ECA_NEIGHBORS_CUDA_TF32=0 | t1m | 0.95 | 0.66 | 0.779 | 0.696 | 1.64 | | |
+| g12 | | t1m | 0.99 | 0.66 | 0.902 | 0.807 | 1.77 | | |
+| g12 | | t10m | 0.95 | 7.30 | 14.2 (cells 0.92) | 0.687 | 23.7 | 76.0 | yes |
 
 "own pairs" = the fraction of the computed pairs that belong to a row's own chosen cells (the rest is tile padding and
 cells chosen by other rows of the group). g1 computed each group's union of cells for all its 64 rows: two thirds of
@@ -49,6 +62,96 @@ its work was wasted. g2 lists, per cell, the rows that chose it (in shared memor
 on t10m. Total = plan (CPU: index 4.6 s, calibration 2.5 s on t10m) + GPU (upload and sort 0.4 s, cells 2.1 s,
 search, results 0.4 s). The search runs at about a quarter of the slice's float32 peak; next: the dot products on the
 tensor cores.
+
+g3, the tensor cores: mma.sync m16n8k8 in TF32 on the rows' float32 differences from the centre of the cell searched
+(the candidates' cell), the estimate |u|^2 + |r|^2 - 2 u.r with float32 norms, the error bound (2^-10 + (2d + 40)
+2^-22 + (4d + 32) 2^-24)(1 + 2^-6) (|u|^2 + |r|^2), derived in `search()`: TF32 rounding (2^-11 an operand) is the
+main term; the accumulation is bounded as truncating with 9 terms an instruction, about twice the error reported for
+A100 tensor cores. The differences from the centre are small, so the wider bound keeps only 0.5 % more candidates.
+The search got only 11 to 18 % faster: the dot products were no longer the bottleneck.
+
+ncu on g4 (300,000 rows of t1m, `prof.sh`, lineinfo build; the MIG slice needs `--clock-control none`): occupancy 25
+% (2 blocks of 8 warps an SM; 128 registers, 47 KB shared), no warp eligible 58 % of the cycles; the rank-based kth
+(every candidate against every other) 36 % of the stall samples and 57 % of the instructions; the barrier after a
+tile's tightening 26 % (the warps without a row to tighten wait for those with one); the staging loads 9 %; the
+tensor-core instructions 0.8 % of the instructions. g5's bit-search kth removed most of those instructions but only
+13 % of the time: what is left is the tightening's latency (32 dependent warp sums) with the rest of the block waiting.
+
+### g6 to g10: the tightening (t1m, recall 0.95, `exp.sh`; GPU search only, the plan unchanged)
+
+Every result below is the same as g5's (same recall to the last digit; g10 checked against the CPU, next table). The
+final result does not depend on when a row's buffer is tightened nor on how tight the threshold is: any threshold at
+or above the true k-th smallest upper bound discards only candidates that can never be among the k nearest. That is
+what makes the deferred tightening and the approximate kth below exact.
+
+| build | change | B / tiles of slack / kth bits | search s | kept (M) | tightenings (M) |
+|---|---|---|---|---|---|
+| g5 | | 96 / 1 / 32 | 0.949 | 376 | 3.04 |
+| g6 | warp sums by `__reduce_add_sync` (sm_80+) | 96 / 1 / 32 | 0.882 | 376 | 3.04 |
+| g6 | | 160 / 1 / 32 | 0.866 | 442 | 2.55 |
+| g6 | | 256 / 1 / 32 | 0.840 | 518 | 2.22 |
+| g6m3 | 3 blocks an SM (`__launch_bounds__(NT, 3)`) | 96 / 1 / 32 | 0.856 | 376 | 3.04 |
+| g6m3 | | 256 / 1 / 32 | 0.843 | 518 | 2.22 |
+| g7 | kth keeps its keys in registers (12 a lane), starts below the bits the smallest and the largest share (`__reduce_min/max_sync`) | 96 / 1 / 32 | 0.726 | 376 | 3.04 |
+| g7 | | 256 / 1 / 32 | 0.732 | 518 | 2.22 |
+| g8a | kth reads the upper bounds themselves (no copy of their keys to shared memory: 36 KB less shared) | 96 / 1 / 32 | 0.707 | 376 | 3.04 |
+| g8a | | 160 / 1 / 32 | 0.712 | 442 | 2.55 |
+| g8b | deferred: during a cell only rows near the buffer's end (or the first time k are in) are tightened; the rest once, after the cell | 96 / 1 / 32 | 0.712 | 376 | 3.04 |
+| g8b | | 96 / 2 / 32 | **0.687** | 458 | 2.59 |
+| g8b | | 96 / 4 / 32 | 0.711 | 543 | 2.29 |
+| g8b | | 160 / 2 / 32 | 0.691 | 507 | 2.31 |
+| g8b | | 64 / 2 / 32 | 0.689 | 430 | 2.86 |
+| g8m3 | g8b, 3 blocks an SM | 96 / 2 / 32 | 0.739 | 458 | 2.59 |
+| g9 | kth stops after a number of bits, its threshold an upper bound | 96 / 2 / 16 | 0.647 | 458 | 2.59 |
+| g9 | | 96 / 2 / 12 | 0.629 | 458 | 2.59 |
+| g9 | | 96 / 2 / 10 | **0.621** | 459 | 2.60 |
+| g9 | | 96 / 2 / 8 | 0.615 | 464 | 2.63 (2 last resorts) |
+| g10 | rows and centres padded to a multiple of 8 floats on the GPU; the TF32 staging by float4 loads, 4 threads a row | 96 / 2 / 10 | **0.528** | 459 | 2.60 |
+| g11 | the settings above as constants | 96 / 2 / 10 | 0.528 (cells 0.096) | 459 | 2.60 |
+| g12 | cells: the bounds' dot products by float4 loads (the same order of operations) | 96 / 2 / 10 | 0.527 (cells **0.058**) | 459 | 2.60 |
+
+B = the buffer's size after which a row is tightened (from k: (2(k + 1) + 64) rounded up to 16, 96 at k 15); slack =
+tiles of 16 candidates the buffer may grow past B within a cell before it must be tightened at once. Kept: candidates
+written to the buffers; tightenings: kth calls. Rejected: 3 blocks an SM (g6m3, g8m3: the registers capped, 528-564
+bytes spilled; slower once the tightening was fast), a larger B (more candidates kept than tightenings saved once kth was
+cheap), 4 tiles of slack, 8 kth bits (2 rows fell to the last resort, `nearest_k`, for 1 % more speed). Taken as
+constants: 2 blocks an SM, B as before, 2 tiles of slack, 10 bits (`KTH_BITS`).
+
+ncu on g8b (`prof-g8bp`, 300,000 rows): 136 ms (g5 197 ms); staging 15 % of the stall samples, kth about 20 %, barriers
+about 13 %, the pair test 8 %, the final double-precision step 5 %. g10 then cut the staging (float4 loads of padded
+rows instead of one float a thread) and the rest of kth (10 bits). The cells step rose from 0.080 to 0.096 s with
+the padded rows; g12 reads the rows and centres there by float4 (the d dimensions in order, the rest one by one, so
+the bounds stay en_bounds' to the bit): 0.058 s. g12 on t10m: search 21.8 -> 14.2 s, total 31.8 -> 23.7 s (CPU 76.0
+s), the same result; the plan (CPU, 4 threads, 7.3 s) is now a third of the total there.
+
+Several GPUs (`devices=`): the groups are split by rows into contiguous ranges, one per GPU, each with a full copy of
+the data; a row's result does not depend on the other rows', so the result is the same for any number of GPUs (tested
+with the same GPU listed three times; no multi-GPU node used yet).
+
+### cuVS 26.10 on the same GPU (2026-12-07, `cuvs.sh`, `bench_cuvs.py`, job 55100720)
+
+cuvs-cu12 26.10.0, cupy-cuda12x 14.2.0 (`cuvs-venv`), the same MIG slice, t1m k 15, end to end (the input copied to
+the GPU, index, every row searched, results back; a 20,000-row warm-up first), recall as bench_ann.py (the row itself
+dropped from k + 1). eca = plan + GPU search of g5.
+
+| method | settings | s | recall |
+|---|---|---|---|
+| eca g5 | recall 0.95 | 1.85 | 0.949 |
+| eca g5 | recall 0.99 | 2.34 | 0.990 |
+| eca g12 | recall 0.95 | 1.39 | 0.949 |
+| eca g12 | recall 0.99 | 1.77 | 0.990 |
+| IVF-Flat | 4,096 lists, 10 probes | 5.96 | 0.931 |
+| IVF-Flat | 20 probes | 8.87 | 0.985 |
+| IVF-Flat | 50 probes | 17.3 | 0.9986 |
+| all_neighbors NN-descent | graph degree 16, intermediate 32 | 22.2 | 0.979 |
+| all_neighbors NN-descent | 32 / 64 | 23.2 | 0.988 |
+| all_neighbors NN-descent | 48 / 96 | 23.8 | 0.993 |
+| CAGRA | graph degree 32, intermediate 64, itopk 32 | 371 | 0.969 |
+| CAGRA | itopk 64 | 713 | 0.993 |
+
+CAGRA spends nearly all of its time building its graph on this slice; graph degree 64 and brute force did not finish
+in the job's 40 minutes. At 0.95 eca g5 is about 3.5x faster than the fastest cuVS method (IVF-Flat, interpolated),
+at 0.99 about 4x; NN-descent about 10x slower than eca at 0.99. g12: about 4.5x IVF-Flat at 0.95, 5x at 0.99.
 
 ## 0.0.3: approximate search (2026-12-06, branch `approx`)
 

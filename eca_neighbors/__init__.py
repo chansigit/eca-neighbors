@@ -57,7 +57,7 @@ def _threads(num_threads):
     return max(1, len(os.sched_getaffinity(0)) if num_threads is None else int(num_threads))
 
 
-def knn(X, k, num_threads=None, cell=CELL, approx=False, recall=0.95, compact=False, device="cpu"):
+def knn(X, k, num_threads=None, cell=CELL, approx=False, recall=0.95, compact=False, device="cpu", devices=None):
     """Each row's k nearest other rows of X by Euclidean distance.
 
     X: rows x dimensions (1 to 1024), searched as float32. k: 1 <= k < rows. num_threads: default the CPUs of the
@@ -72,31 +72,47 @@ def knn(X, k, num_threads=None, cell=CELL, approx=False, recall=0.95, compact=Fa
     exact for the sample). Distances are exact and nearest first, ties
     by index; the result is still the same for any num_threads (not for any cell). The exact search when no budget
     reaches `recall` or the input is small.
-    device: "cuda" runs the approximate search's search on the current CUDA device (the index and the calibration
-    stay on the CPU): the same result as on the CPU, bit for bit. Needs approx=True and a build with CUDA."""
+    device: "cuda" runs the approximate search's search on CUDA devices (the index and the calibration stay on the
+    CPU): the same result as on the CPU, bit for bit. Needs approx=True and a build with CUDA.
+    devices (device "cuda"): None the current device, an int n the first n, or a list of device numbers; each holds
+    all of X and searches its share of the rows. The result does not depend on them."""
     X = _checked(X, k)
     if device == "cuda":
-        return _gpu_knn(X, int(k), _threads(num_threads), int(cell), bool(approx), _recall(recall), bool(compact))
+        return _gpu_knn(X, int(k), _threads(num_threads), int(cell), bool(approx), _recall(recall), bool(compact),
+                        devices)
     if device != "cpu":
         raise ValueError(f"device must be 'cpu' or 'cuda', not {device!r}")
+    if devices is not None:
+        raise ValueError("devices is for device='cuda'")
     idx, dist, _ = _lib().knn(X, int(k), _threads(num_threads), int(cell), bool(compact), bool(approx), _recall(recall))
     return idx, dist
 
 
-def _gpu_knn(X, k, threads, cell, approx, recall, compact):
-    """knn(device="cuda"): the CPU's plan (index, cells, row budget), then the search on the current CUDA device."""
+def _gpu_knn(X, k, threads, cell, approx, recall, compact, devices):
+    """knn(device="cuda"): the CPU's plan (index, cells, row budget), then the search on the CUDA devices."""
     if not approx:
         raise ValueError("device='cuda' runs the approximate search only: pass approx=True")
     try:
         from . import _gpu
     except ImportError as e:
         raise RuntimeError("this eca-neighbors was built without CUDA") from e
-    if _gpu.device_count() < 1:
+    nd = _gpu.device_count()
+    if nd < 1:
         raise RuntimeError("eca-neighbors: no CUDA device")
+    if devices is None:
+        devs = []
+    elif isinstance(devices, (int, np.integer)) and not isinstance(devices, bool):
+        if not 1 <= devices <= nd:
+            raise ValueError(f"devices={devices}: this process sees {nd} CUDA device(s)")
+        devs = list(range(int(devices)))
+    else:
+        devs = [int(i) for i in devices]
+        if not devs or len(set(devs)) != len(devs) or not all(0 <= i < nd for i in devs):
+            raise ValueError(f"devices must be distinct device numbers below {nd}, not {devices!r}")
     qid, co, cen, nbr, R, _ = _lib().plan(X, k, threads, cell, recall)
     if R == 0:  # a small input: the exact search, as on the CPU
         return _lib().knn(X, k, threads, cell, compact, True, recall)[:2]
-    return _gpu.search(X, k, qid, co, cen, nbr, R, threads, compact)[:2]
+    return _gpu.search(X, k, qid, co, cen, nbr, R, threads, compact, devs)[:2]
 
 
 def knn_counts(X, k, marked, num_threads=None, cell=CELL, approx=False, recall=0.95):

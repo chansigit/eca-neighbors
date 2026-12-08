@@ -280,6 +280,12 @@ def test_device_checked():
         knn(X, 5, device="tpu")
     with pytest.raises(ValueError):
         knn(X, 5, device="cuda")  # the exact search runs on the CPU only
+    with pytest.raises(ValueError):
+        knn(X, 5, approx=True, devices=1)  # devices is for device="cuda"
+    if _gpu_ok():
+        for bad in (0, 99, [0, 0], [], [-1]):
+            with pytest.raises(ValueError):
+                knn(X, 5, approx=True, device="cuda", devices=bad)
 
 
 @pytest.mark.skipif(not _gpu_ok(), reason="built without CUDA, or no CUDA device")
@@ -306,6 +312,12 @@ def test_gpu_same_as_cpu(tf32, monkeypatch):
         qid, co, cen, nbr, R2, _ = _core.plan(X, 12, 2, 64, 0.9, R)
         got = _gpu.search(X, 12, qid, co, cen, nbr, R2, 2)
         assert np.array_equal(got[0], want[0]) and np.array_equal(got[1], want[1]), R
+        got = _gpu.search(X, 12, qid, co, cen, nbr, R2, 2, False, [0, 0, 0])  # three shares (one device here)
+        assert np.array_equal(got[0], want[0]) and np.array_equal(got[1], want[1]), R
+    want = knn(X, 12, approx=True)
+    for devices in (1, [0]):
+        got = knn(X, 12, approx=True, device="cuda", devices=devices)
+        assert np.array_equal(got[0], want[0]) and np.array_equal(got[1], want[1]), devices
     Y = blobs(4000, 8, seed=11)
     Y[::2] = Y[0]
     for k in (10, 100):
