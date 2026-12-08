@@ -59,6 +59,10 @@ nested subsets (t1m: 1,067,882 rows, t10m: 10,014,612 rows, 50 PCs).
 | g19 | same build, ECA_NEIGHBORS_CUDA_TF32=0 | t1m | 0.95 | 0.66 | 0.770 | 0.696 | 1.64 | | |
 | g19 | | t1m | 0.99 | 0.67 | 0.795 | 0.807 | 1.66 | | |
 | g19 | | t10m | 0.95 | 7.28 | 12.3 (cells 0.91) | 0.687 | 21.9 | 76.1 | yes |
+| c1 | the k-means of the index on the GPU (below) | t1m | 0.95 | 0.58 (k-means 0.054) | 0.462 | 0.696 | 1.25 | 3.12 | yes |
+| c1 | same build, ECA_NEIGHBORS_CUDA_TF32=0 | t1m | 0.95 | 0.58 | 0.770 | 0.696 | 1.56 | | |
+| c1 | | t1m | 0.99 | 0.59 | 0.797 | 0.807 | 1.59 | | |
+| c1 | | t10m | 0.95 | 5.72 (k-means 0.66) | 12.3 | 0.687 | 20.0 | 76.0 | yes |
 
 "own pairs" = the fraction of the computed pairs that belong to a row's own chosen cells (the rest is tile padding and
 cells chosen by other rows of the group). g1 computed each group's union of cells for all its 64 rows: two thirds of
@@ -143,6 +147,32 @@ loads 15 %, barriers 12.7 %); the test's shared loads were the largest single it
 Several GPUs (`devices=`): the groups are split by rows into contiguous ranges, one per GPU, each with a full copy of
 the data; a row's result does not depend on the other rows', so the result is the same for any number of GPUs (tested
 with the same GPU listed three times; no multi-GPU node used yet).
+
+### The plan on the GPU, step 1: the k-means (c1)
+
+After g19 the CPU's plan was a third of the total on t10m (7.3 of 21.9 s). perf of the plan alone (`perf.sh`,
+`plan_perf.py`, t10m, 4 threads of an EPYC 8224P, Zen 4, 6.09 s: setup 4.41, calibration 1.61): the k-means'
+assignment `en_assign` 31 % of the samples, `en_search` (the calibration's exact search of its 4,000 rows and the
+cells' neighbours) 21 %, the loops of `en_index_build` 29 % (the rows' distances to their centre, the sort within the
+cells, the rows' norms and packing), the cells' sums 2.4 %, the sorts' comparisons 3.5 %.
+
+c1 moves both levels of the k-means to the GPU (`_gpu.cells`) and gives the CPU's plan the assignment
+(`plan(..., asg=, ncell=)`); the CPU builds the rest from it as before. The same as the CPU's to the bit: the same
+samples (the partial Fisher-Yates draw with splitmix64 stays on the host, one cluster a thread), the same seeds, 4
+Lloyd iterations; the distance fma(-2, dot, |c|^2 + |x|^2) with the dot an fma chain in the dimensions' order and ties
+to the lower centre (`k_assign`: 64 rows and 64 centres a block, 4 x 4 a thread); the sums in double in the rows'
+order (a warp a cell, a dimension a lane), the centres (float)(sum / count); empty cells dropped. Test
+`test_gpu_cells_same_as_cpu`: 7 inputs (300 duplicates of each of a few points, 37 dimensions, half the rows one
+point, one level, one cell) give the CPU's plan exactly.
+
+| data | k-means on the GPU s (upload, k-means) | CPU setup s before -> after | plan s | total s |
+|---|---|---|---|---|
+| t1m | 0.054 (0.024, 0.029) | 0.36 -> 0.22 | 0.665 -> 0.583 | 1.33 -> 1.25 |
+| t10m | 0.66 (0.26, 0.40) | 4.43 -> 2.29 | 7.28 -> 5.72 | 21.9 -> 20.0 |
+
+Left on the CPU: the rows' distances to their centre and the sort, the packing of the rows (which only the CPU's
+search uses: here only the calibration's), the centres' neighbours, the calibration (2.7 s on t10m); and the data is
+uploaded twice (0.26 s on t10m). Step 2 moves those.
 
 ### cuVS 26.10 on the same GPU (2026-12-07, `cuvs.sh`, `bench_cuvs.py`, job 55100720)
 

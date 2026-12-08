@@ -89,7 +89,8 @@ def knn(X, k, num_threads=None, cell=CELL, approx=False, recall=0.95, compact=Fa
 
 
 def _gpu_knn(X, k, threads, cell, approx, recall, compact, devices):
-    """knn(device="cuda"): the CPU's plan (index, cells, row budget), then the search on the CUDA devices."""
+    """knn(device="cuda"): the k-means cells on the GPU (the CPU's, bit for bit), the CPU's plan from them (index, row
+    budget), then the search on the CUDA devices."""
     if not approx:
         raise ValueError("device='cuda' runs the approximate search only: pass approx=True")
     try:
@@ -109,7 +110,8 @@ def _gpu_knn(X, k, threads, cell, approx, recall, compact, devices):
         devs = [int(i) for i in devices]
         if not devs or len(set(devs)) != len(devs) or not all(0 <= i < nd for i in devs):
             raise ValueError(f"devices must be distinct device numbers below {nd}, not {devices!r}")
-    qid, co, cen, nbr, R, _ = _lib().plan(X, k, threads, cell, recall)
+    asg, C, _ = _gpu.cells(X, cell, threads, devs[0] if devs else -1)  # the k-means on the GPU, the same cells
+    qid, co, cen, nbr, R, _ = _lib().plan(X, k, threads, cell, recall, asg=asg, ncell=C)
     if R == 0:  # a small input: the exact search, as on the CPU
         return _lib().knn(X, k, threads, cell, compact, True, recall)[:2]
     return _gpu.search(X, k, qid, co, cen, nbr, R, threads, compact, devs)[:2]

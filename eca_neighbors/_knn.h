@@ -607,8 +607,10 @@ static inline int en_put16(__m512 uv, __m512 lv, __m512i iv, __mmask16 m, float 
 /* k-means cells of about `cell` rows. One level: n / cell centres (en_kmeans over all rows). Two levels: sqrt(n /
  * cell) top centres over all rows, then each top cluster's rows into (its rows / cell) cells of their own: n x
  * 2 sqrt(n / cell) distances to centres instead of n x n / cell. Every cell's centre is the mean of its rows, empty
- * cells dropped; then the rows sorted and packed. Returns 0, or -1 when out of memory. */
-static int en_index_build(const float *X, int n, int d, int cell, int two_level, int threads, en_index *ix) {
+ * cells dropped; then the rows sorted and packed. asg0 (not NULL): its C0 cells instead of the k-means (the GPU's,
+ * the same). Returns 0, or -1 when out of memory. */
+static int en_index_build(const float *X, int n, int d, int cell, int two_level, int threads, const int32_t *asg0,
+                          int C0, en_index *ix) {
     memset(ix, 0, sizeof(*ix));
     ix->n = n;
     ix->d = d;
@@ -623,7 +625,11 @@ static int en_index_build(const float *X, int n, int d, int cell, int two_level,
     en_rid *rid = NULL;
     int *co = NULL;
     if (!asg) goto done;
-    if (C1 < 2) { /* one level */
+    if (asg0) { /* the cells given (the GPU's k-means: the same as below, bit for bit; C0 of them, some maybe empty) */
+        memcpy(asg, asg0, sizeof(int) * n);
+        C = C0;
+        if (!(cen = en_alloc(sizeof(float) * (size_t)C * d))) goto done;
+    } else if (C1 < 2) { /* one level */
         if (!(cen = en_alloc(sizeof(float) * (size_t)C * d))) goto done;
         if (en_kmeans(X, NULL, n, d, C, 0x5C2B1E7ull, threads, cen, asg)) goto done;
     } else {
@@ -1324,11 +1330,13 @@ static int32_t *en_cell_nbrs(const en_index *ix, int M, int threads) {
  * budget *Rp (0: the exact search, *nbrp NULL). Returns 0, or -1 when out of memory; the caller frees ix and *nbrp
  * either way. */
 static int en_prep(const float *X, int n, int d, int k, int threads, int cell, int approx, double recall,
-                   int64_t budget, int *Mp, en_index *ix, int32_t **nbrp, int64_t *Rp, int64_t *st) {
+                   int64_t budget, const int32_t *asg0, int C0, int *Mp, en_index *ix, int32_t **nbrp, int64_t *Rp,
+                   int64_t *st) {
     int M = *Mp;
     *nbrp = NULL;
     *Rp = 0;
-    if (en_index_build(X, n, d, cell, approx, threads, ix)) return -1; /* ix zeroed: freeing it again is a no-op */
+    /* on failure ix is zeroed: freeing it again is a no-op */
+    if (en_index_build(X, n, d, cell, approx, threads, asg0, C0, ix)) return -1;
     st[3] = ix->C;
     if (approx && M > ix->C - 1) M = ix->C - 1;
     if (approx && M >= 1) {
@@ -1359,10 +1367,11 @@ static int en_prep(const float *X, int n, int d, int k, int threads, int cell, i
 /* The approximate search's plan for another device (eca_neighbors' GPU search, _gpu.cu): en_knn's index and
  * calibration, then the row at each sorted position (qid, n, the caller's) and, malloc'ed for the caller to free,
  * the cell offsets in sorted positions (*cop, C + 1) and the centres (*cenp, C x d), and each cell's *Mp neighbour
- * cells (*nbrp, C x *Mp). *Rp 0: the exact search, *nbrp NULL. Returns 0, or -1 when out of memory. */
+ * cells (*nbrp, C x *Mp). *Rp 0: the exact search, *nbrp NULL. asg0 (not NULL): the C0 k-means cells, computed
+ * already (the GPU's, _gpu.cu cells()). Returns 0, or -1 when out of memory. */
 static int en_plan(const float *X, int n, int d, int k, int threads, int cell, double recall, int64_t budget, int M,
-                   int32_t *qid, int *Cp, int32_t **cop, float **cenp, int32_t **nbrp, int *Mp, int64_t *Rp,
-                   int64_t *stats) {
+                   const int32_t *asg0, int C0, int32_t *qid, int *Cp, int32_t **cop, float **cenp, int32_t **nbrp,
+                   int *Mp, int64_t *Rp, int64_t *stats) {
     if (threads < 1) threads = 1;
     if (cell < 16) cell = 16;
     en_lut_init();
@@ -1378,7 +1387,7 @@ static int en_plan(const float *X, int n, int d, int k, int threads, int cell, d
     *cop = NULL;
     *cenp = NULL;
     *nbrp = NULL;
-    if (en_prep(X, n, d, k, threads, cell, 1, recall, budget, &M, &ix, &nbr, &R, st)) goto done;
+    if (en_prep(X, n, d, k, threads, cell, 1, recall, budget, asg0, C0, &M, &ix, &nbr, &R, st)) goto done;
     if (!(*cop = malloc(sizeof(int32_t) * (ix.C + 1))) || !(*cenp = malloc(sizeof(float) * (size_t)ix.C * d))) goto done;
     memcpy(qid, ix.qid, sizeof(int32_t) * n);
     memcpy(*cop, ix.co, sizeof(int32_t) * (ix.C + 1));
@@ -1430,7 +1439,7 @@ static int en_knn(const float *X, int n, int d, int k, int threads, int cell, in
     int *blk = NULL;
     int32_t *nbr = NULL;
     int64_t R = 0;
-    if (en_prep(X, n, d, k, threads, cell, approx, recall, budget, &M, &ix, &nbr, &R, st)) goto done;
+    if (en_prep(X, n, d, k, threads, cell, approx, recall, budget, NULL, 0, &M, &ix, &nbr, &R, st)) goto done;
     if ((nblk = en_blocks(&ix, NULL, n, &blk, &maxnr)) < 0) goto done;
     st[5] = (int64_t)((en_now() - t0) * 1e9) - st[11];
     ret = en_search(&ix, X, k, threads, nblk, blk, maxnr, NULL, nbr, M, R, NULL, idx, dist, idx32, dist32, marked,

@@ -13,12 +13,16 @@ cdef extern from *:
     """
     #include <stdint.h>
     extern "C" int eng_device_count(void);
+    extern "C" int eng_cells(const float *X, int64_t n, int d, int cell, int threads, int dev, int32_t *asg, int *Cp,
+                             int64_t *stats, char *err, int errlen);
     extern "C" int eng_search(const float *X, int64_t n, int d, int k, const int32_t *qid, const int32_t *co, int C,
                               const float *cen, const int32_t *nbr, int M, int64_t R, int threads, const int *devs,
                               int ndev, int64_t *idx64, double *dist64, int32_t *idx32, float *dist32, int64_t *stats,
                               char *err, int errlen);
     """
     int eng_device_count() nogil
+    int eng_cells(const float *X, int64_t n, int d, int cell, int threads, int dev, int32_t *asg, int *Cp,
+                  int64_t *stats, char *err, int errlen) nogil
     int eng_search(const float *X, int64_t n, int d, int k, const int32_t *qid, const int32_t *co, int C,
                    const float *cen, const int32_t *nbr, int M, int64_t R, int threads, const int *devs, int ndev,
                    int64_t *idx64, double *dist64, int32_t *idx32, float *dist32, int64_t *stats, char *err,
@@ -30,6 +34,23 @@ NSTATS = 13
 def device_count():
     """The number of CUDA devices this process sees (0 without a driver)."""
     return eng_device_count()
+
+
+def cells(const float[:, ::1] X, int cell, int threads, int dev=-1):
+    """(asg int32 n, C, stats int64[2]: ns upload, ns k-means): the approximate search's k-means cells on device dev
+    (-1: the current one), the same as the CPU's (en_index_build), for _core.plan(asg=, ncell=)."""
+    cdef int64_t n = X.shape[0]
+    cdef int d = X.shape[1], C = 0, ret
+    cdef char err[512]
+    asg = np.empty(n, dtype=np.int32)
+    stats = np.zeros(2, dtype=np.int64)
+    cdef int32_t[::1] a = asg
+    cdef int64_t[::1] s = stats
+    with nogil:
+        ret = eng_cells(&X[0, 0], n, d, max(cell, 16), threads, dev, &a[0], &C, &s[0], err, 512)
+    if ret:
+        raise RuntimeError(err.decode(errors="replace"))
+    return asg, C, stats
 
 
 def search(const float[:, ::1] X, int k, const int32_t[::1] qid, const int32_t[::1] co, const float[:, ::1] cen,

@@ -16,15 +16,22 @@ cdef extern from "_knn.h" nogil:
                int64_t budget, int M, int64_t *idx, double *dist, int32_t *idx32, float *dist32,
                const uint8_t *marked, int32_t *counts, int64_t *stats)
     int en_plan(const float *X, int n, int d, int k, int threads, int cell, double recall, int64_t budget, int M,
-                int32_t *qid, int *Cp, int32_t **cop, float **cenp, int32_t **nbrp, int *Mp, int64_t *Rp,
-                int64_t *stats)
+                const int32_t *asg0, int C0, int32_t *qid, int *Cp, int32_t **cop, float **cenp, int32_t **nbrp,
+                int *Mp, int64_t *Rp, int64_t *stats)
 
 
-def plan(const float[:, ::1] X, int k, int threads, int cell, double recall=0.95, int64_t budget=0, int ncells=64):
+def plan(const float[:, ::1] X, int k, int threads, int cell, double recall=0.95, int64_t budget=0, int ncells=64,
+         const int32_t[::1] asg=None, int ncell=0):
     """The approximate search's plan for the GPU (en_plan in _knn.h): (qid int32 n: the row at each sorted position,
     co int32 C + 1: the cell offsets, cen float32 C x d: the centres, nbr int32 C x M: each cell's neighbour cells,
-    R: the row budget, stats). R 0: the exact search, nbr None."""
+    R: the row budget, stats). R 0: the exact search, nbr None. asg (with ncell): the k-means cells computed already
+    (_gpu.cells)."""
     cdef int n = X.shape[0], d = X.shape[1], C = 0, M = 0, ret
+    cdef const int32_t *a0 = NULL
+    if asg is not None:
+        if asg.shape[0] != n:
+            raise ValueError("asg must hold one cell per row")
+        a0 = &asg[0]
     cdef int64_t R = 0
     cdef int32_t *co = NULL
     cdef int32_t *nbr = NULL
@@ -34,8 +41,8 @@ def plan(const float[:, ::1] X, int k, int threads, int cell, double recall=0.95
     cdef int32_t[::1] q = qid
     cdef int64_t[::1] s = stats
     with nogil:
-        ret = en_plan(&X[0, 0], n, d, k, threads, cell, recall, budget, ncells, &q[0], &C, &co, &cen, &nbr, &M, &R,
-                      &s[0])
+        ret = en_plan(&X[0, 0], n, d, k, threads, cell, recall, budget, ncells, a0, ncell, &q[0], &C, &co, &cen, &nbr,
+                      &M, &R, &s[0])
     if ret:
         raise MemoryError("eca_neighbors: out of memory in the neighbour search")
     try:

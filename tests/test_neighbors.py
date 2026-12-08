@@ -289,6 +289,31 @@ def test_device_checked():
 
 
 @pytest.mark.skipif(not _gpu_ok(), reason="built without CUDA, or no CUDA device")
+def test_gpu_cells_same_as_cpu():
+    """The GPU's k-means cells (_gpu.cells) give the CPU's plan bit for bit: two levels with several cell sizes, one
+    level (fewer than 4 cells), one cell; duplicates, far from the origin, half the rows one point."""
+    from eca_neighbors import _core, _gpu
+
+    Y = blobs(4000, 8, seed=11)
+    Y[::2] = Y[0]
+    cases = [
+        (blobs(20000, 10, seed=5, dup=300), (16, 64, 512)),
+        (blobs(12000, 37, seed=7, dup=200) + np.float32(40), (128,)),
+        (Y, (64,)),
+        (blobs(1500, 6, seed=3), (512,)),
+        (blobs(600, 6, seed=4), (512,)),
+    ]
+    for X, cell_sizes in cases:
+        for cell in cell_sizes:
+            want = _core.plan(X, 12, 3, cell, 0.95)
+            asg, C, _ = _gpu.cells(X, cell, 3)
+            got = _core.plan(X, 12, 3, cell, 0.95, asg=asg, ncell=C)
+            for w, g in zip(want[:4], got[:4]):
+                assert (w is None and g is None) or np.array_equal(w, g), (X.shape, cell)
+            assert want[4] == got[4], (X.shape, cell)
+
+
+@pytest.mark.skipif(not _gpu_ok(), reason="built without CUDA, or no CUDA device")
 @pytest.mark.parametrize("tf32", ["1", "0"])
 def test_gpu_same_as_cpu(tf32, monkeypatch):
     """device="cuda": the approximate search's result of the CPU, bit for bit: blobs with duplicates and ties, several

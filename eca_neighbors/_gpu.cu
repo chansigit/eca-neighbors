@@ -23,10 +23,15 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
+
+#include <cub/device/device_radix_sort.cuh>
+#include <cub/device/device_scan.cuh>
 
 namespace {
 
@@ -728,6 +733,294 @@ int64_t ns_since(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t).count();
 }
 
+// ---- The cells of the approximate search on the GPU: en_index_build's two-level k-means (en_kmeans), bit for bit:
+// the same samples (splitmix64, partial Fisher-Yates), the same float32 distances (en_assign: the dot product a chain
+// of fused multiply-adds in dimension order, then (|c|^2 + |q|^2) - 2 a in one rounding, the first centre of the
+// smallest) and the same means (en_cell_sums: in double, in the rows' order, divided, rounded to float).
+
+constexpr int AT = 64, ADK = 16;  // k_assign: rows and centres per tile, dimensions per step
+
+uint64_t en_rand(uint64_t *s) {  // splitmix64 (_knn.h)
+    uint64_t z = (*s += 0x9E3779B97F4A7C15ull);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
+
+// en_kmeans' sample: the first ms entries of a partial Fisher-Yates shuffle of 0 .. m - 1 from the splitmix64 state
+// seed (an entry is never read again once its step is past: only the swapped ones are kept, in a hash map)
+void fy_sample(int64_t m, int64_t ms, uint64_t seed, int32_t *out) {
+    std::unordered_map<int64_t, int32_t> sw;
+    sw.reserve((size_t)(2 * ms));
+    for (int64_t i = 0; i < ms; i++) {
+        const int64_t j = i + (int64_t)(en_rand(&seed) % (uint64_t)(m - i));
+        const auto gi = sw.find(i), gj = sw.find(j);
+        const int32_t vi = gi == sw.end() ? (int32_t)i : gi->second, vj = gj == sw.end() ? (int32_t)j : gj->second;
+        out[i] = vj;
+        sw[j] = vi;
+    }
+}
+
+// The nearest centre of each row, as en_assign: blocks of up to AT rows (rid[b.x .. b.y), rid NULL: the rows
+// themselves) of one set b.z, whose centres are sb[b.z] .. sb[b.z + 1]; out[b.x + r]: the centre's number. RN: the rows'
+// squared norms (en_norm), CN the centres'.
+__global__ void __launch_bounds__(256) k_assign(const float *__restrict__ X, int d, int dp, const int32_t *__restrict__ rid,
+                                                const float *__restrict__ RN, const int4 *__restrict__ blk,
+                                                const int32_t *__restrict__ sb, const float *__restrict__ cen,
+                                                const float *__restrict__ CN, int32_t *__restrict__ out) {
+    __shared__ __align__(16) float Rs[ADK][AT + 4], Cs[ADK][AT + 4];
+    const int4 b = blk[blockIdx.x];
+    const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4, nr = b.y - b.x, c0 = sb[b.z], c1 = sb[b.z + 1];
+    float nq[4], bv[4];
+    int bj[4];
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        const int r = ty * 4 + i;
+        nq[i] = r < nr ? RN[rid ? rid[b.x + r] : b.x + r] : 0.f;
+        bv[i] = INFINITY;
+        bj[i] = 0x7fffffff;
+    }
+    for (int cs = c0; cs < c1; cs += AT) {
+        const int nct = min(AT, c1 - cs);
+        float acc[4][4];
+#pragma unroll
+        for (int i = 0; i < 4; i++)
+#pragma unroll
+            for (int j = 0; j < 4; j++) acc[i][j] = 0.f;
+        for (int t0 = 0; t0 < d; t0 += ADK) {
+            const int kd = min(ADK, d - t0);
+            __syncthreads();
+            for (int e = tid; e < ADK * AT; e += 256) {
+                const int r = e / ADK, kk = e % ADK;
+                Rs[kk][r] = r < nr && kk < kd ? X[(int64_t)(rid ? rid[b.x + r] : b.x + r) * dp + t0 + kk] : 0.f;
+                Cs[kk][r] = r < nct && kk < kd ? cen[(int64_t)(cs + r) * dp + t0 + kk] : 0.f;
+            }
+            __syncthreads();
+            for (int kk = 0; kk < kd; kk++) {  // only the d dimensions: the chain as en_dots has it
+                const float4 a = *(const float4 *)&Rs[kk][ty * 4], c = *(const float4 *)&Cs[kk][tx * 4];
+                const float av[4] = {a.x, a.y, a.z, a.w}, cv[4] = {c.x, c.y, c.z, c.w};
+#pragma unroll
+                for (int i = 0; i < 4; i++)
+#pragma unroll
+                    for (int j = 0; j < 4; j++) acc[i][j] = __fmaf_rn(av[i], cv[j], acc[i][j]);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (tx * 4 + j >= nct) continue;
+            const int c = cs + tx * 4 + j;
+            const float cn = CN[c];
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                const float v = __fmaf_rn(-2.f, acc[i][j], __fadd_rn(cn, nq[i]));
+                if (v < bv[i]) {  // this thread's centres in increasing order: the first of the smallest
+                    bv[i] = v;
+                    bj[i] = c;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int o = 8; o; o >>= 1)  // a row's 16 threads: the smallest (distance, centre)
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const float v = __shfl_xor_sync(FULL, bv[i], o);
+            const int j = __shfl_xor_sync(FULL, bj[i], o);
+            if (v < bv[i] || (v == bv[i] && j < bj[i])) {
+                bv[i] = v;
+                bj[i] = j;
+            }
+        }
+    if (!tx)
+#pragma unroll
+        for (int i = 0; i < 4; i++)
+            if (ty * 4 + i < nr) out[b.x + ty * 4 + i] = bj[i];
+}
+
+// acc[c d + t]: the sum in double of dimension t of the entries ord[off[c] .. off[c + 1]) (rows rid[e], rid NULL: e),
+// in that order (en_cell_sums); a warp per cell and 32 dimensions
+__global__ void k_sums(const float *__restrict__ X, int d, int dp, const int32_t *__restrict__ rid,
+                       const int32_t *__restrict__ ord, const int32_t *__restrict__ off, int C, double *acc) {
+    const int lane = threadIdx.x & 31, nd = (d + 31) / 32;
+    const int64_t nw = (int64_t)gridDim.x * blockDim.x / 32;
+    for (int64_t w = (blockIdx.x * (int64_t)blockDim.x + threadIdx.x) / 32; w < (int64_t)C * nd; w += nw) {
+        const int c = (int)(w / nd), t = (int)(w % nd) * 32 + lane;
+        if (t >= d) continue;
+        double s = 0;
+        for (int j = off[c]; j < off[c + 1]; j++) {
+            const int e = ord[j];
+            s = __dadd_rn(s, (double)X[(int64_t)(rid ? rid[e] : e) * dp + t]);
+        }
+        acc[(int64_t)c * d + t] = s;
+    }
+}
+
+// the centres with entries: their means, rounded to float
+__global__ void k_means(const double *__restrict__ acc, const int32_t *__restrict__ off, int C, int d, int dp, float *cen) {
+    for (int64_t e = blockIdx.x * (int64_t)blockDim.x + threadIdx.x; e < (int64_t)C * d; e += (int64_t)gridDim.x * blockDim.x) {
+        const int c = (int)(e / d), m = off[c + 1] - off[c];
+        if (m) cen[(int64_t)c * dp + (e - (int64_t)c * d)] = __double2float_rn(__ddiv_rn(acc[e], (double)m));
+    }
+}
+
+__global__ void k_iota(int32_t *a, int64_t m) {
+    for (int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x; i < m; i += (int64_t)gridDim.x * blockDim.x) a[i] = (int32_t)i;
+}
+
+__global__ void k_hist(const int32_t *key, int64_t m, int32_t *cnt) {
+    for (int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x; i < m; i += (int64_t)gridDim.x * blockDim.x)
+        atomicAdd(cnt + key[i], 1);
+}
+
+// dst[i] = src[idx[i]] (idx NULL: src[i]) + add[i] (add NULL: 0)
+__global__ void k_gather(const int32_t *src, const int32_t *idx, int64_t m, int32_t *dst) {
+    for (int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x; i < m; i += (int64_t)gridDim.x * blockDim.x) dst[i] = src[idx[i]];
+}
+
+__global__ void k_scatter_i(const int32_t *val, const int32_t *pos, int64_t m, int32_t *dst) {
+    for (int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x; i < m; i += (int64_t)gridDim.x * blockDim.x) dst[pos[i]] = val[i];
+}
+
+// centre c = row smp[src[c]]
+__global__ void k_rows(const float *X, int d, int dp, const int32_t *smp, const int32_t *src, int C, float *cen) {
+    for (int64_t e = blockIdx.x * (int64_t)blockDim.x + threadIdx.x; e < (int64_t)C * d; e += (int64_t)gridDim.x * blockDim.x) {
+        const int c = (int)(e / d), t = (int)(e - (int64_t)c * d);
+        cen[(int64_t)c * dp + t] = X[(int64_t)smp[src[c]] * dp + t];
+    }
+}
+
+// en_bucket on the device: the positions 0 .. m - 1 by key (< C), in order within a key (ord), and the offsets (off,
+// C + 1)
+void bucket(const int32_t *key, int64_t m, int C, int32_t *ord, int32_t *off, int nb) {
+    Dev<int32_t> iota(m), kout(m), cnt(C + 1);
+    k_iota<<<nb, 256>>>(iota.p, m);
+    CK(cudaMemset(cnt.p, 0, sizeof(int32_t) * (C + 1)));
+    k_hist<<<nb, 256>>>(key, m, cnt.p);
+    int bits = 1;
+    while ((1ll << bits) < C) bits++;
+    size_t a = 0, b = 0;
+    CK(cub::DeviceRadixSort::SortPairs(nullptr, a, key, kout.p, iota.p, ord, (int)m, 0, bits));
+    CK(cub::DeviceScan::ExclusiveSum(nullptr, b, cnt.p, off, C + 1));
+    Dev<unsigned char> tmp(std::max(a, b));
+    CK(cub::DeviceRadixSort::SortPairs(tmp.p, a, key, kout.p, iota.p, ord, (int)m, 0, bits));
+    CK(cub::DeviceScan::ExclusiveSum(tmp.p, b, cnt.p, off, C + 1));
+}
+
+// blocks of up to AT entries of each set s: entries a[s] .. a[s + 1)
+Dev<int4> *blocks(const std::vector<int64_t> &a, int *nblk) {
+    std::vector<int4> v;
+    for (size_t s = 0; s + 1 < a.size(); s++)
+        for (int64_t e = a[s]; e < a[s + 1]; e += AT) v.push_back(make_int4((int)e, (int)std::min(e + AT, a[s + 1]), (int)s, 0));
+    *nblk = (int)v.size();
+    auto *d = new Dev<int4>(v.size());
+    if (!v.empty()) up(d->p, v.data(), v.size());
+    return d;
+}
+
+// en_kmeans for S sets at once. Set s: the sample rows smp[sp[s] .. sp[s + 1]) (row numbers, on the device), the
+// centres sb[s] .. sb[s + 1] (the set's first sample rows to begin with); 4 iterations, then each row of the set's
+// rows (entries ro[s] .. ro[s + 1] of rid, rid NULL: those rows) to its nearest centre: out (centre numbers, by entry).
+void kmeans(const float *X, int d, int dp, const float *RN, const std::vector<int64_t> &sp, const int32_t *smp,
+            const std::vector<int> &sbh, const std::vector<int64_t> &ro, const int32_t *rid, int32_t *out, int nb) {
+    const int S = (int)sbh.size() - 1, Ct = sbh[S];
+    const int64_t ms = sp[S];
+    Dev<int32_t> sb(S + 1), key(ms), ord(ms), off(Ct + 1), src(Ct);
+    up(sb.p, sbh.data(), S + 1);
+    {
+        std::vector<int32_t> h(Ct);
+        for (int s = 0; s < S; s++)
+            for (int c = sbh[s]; c < sbh[s + 1]; c++) h[c] = (int32_t)(sp[s] + (c - sbh[s]));
+        if (Ct) up(src.p, h.data(), Ct);
+    }
+    Dev<float> cen((size_t)Ct * dp), CN(Ct);
+    Dev<double> acc((size_t)Ct * d);
+    CK(cudaMemset(cen.p, 0, sizeof(float) * (size_t)Ct * dp));
+    k_rows<<<nb, 256>>>(X, d, dp, smp, src.p, Ct, cen.p);
+    int ns = 0, nr = 0;
+    std::unique_ptr<Dev<int4>> bs(blocks(sp, &ns)), br(blocks(ro, &nr));
+    for (int it = 0; it < 4; it++) {
+        k_norms<<<nb, 256>>>(cen.p, Ct, d, dp, CN.p);
+        if (ns) k_assign<<<ns, 256>>>(X, d, dp, smp, RN, bs->p, sb.p, cen.p, CN.p, key.p);
+        bucket(key.p, ms, Ct, ord.p, off.p, nb);
+        k_sums<<<nb, 256>>>(X, d, dp, smp, ord.p, off.p, Ct, acc.p);
+        k_means<<<nb, 256>>>(acc.p, off.p, Ct, d, dp, cen.p);
+    }
+    k_norms<<<nb, 256>>>(cen.p, Ct, d, dp, CN.p);
+    if (nr) k_assign<<<nr, 256>>>(X, d, dp, rid, RN, br->p, sb.p, cen.p, CN.p, out);
+    CK(cudaGetLastError());
+    CK(cudaDeviceSynchronize());
+}
+
+// en_index_build's cells (two levels, cell >= 16): asg (n, the cell of each row, before the empty cells are
+// dropped) and their number *Cp. st: [0] ns upload, [1] ns k-means.
+void cells(const float *X, int64_t n, int d, int cell, int threads, int dev, int32_t *asg, int *Cp, int64_t *st) {
+    auto t0 = std::chrono::steady_clock::now();
+    if (dev >= 0) CK(cudaSetDevice(dev));
+    CK(cudaGetDevice(&dev));
+    cudaDeviceProp pr;
+    CK(cudaGetDeviceProperties(&pr, dev));
+    const int nb = pr.multiProcessorCount * 8, dp = (d + 7) / 8 * 8;
+    int C = (int)(n / cell);
+    if (C < 1) C = 1;
+    const int C1 = (int)std::sqrt((double)C);
+    Dev<float> Xd((size_t)n * dp), RN(n);
+    CK(cudaMemset(Xd.p, 0, sizeof(float) * (size_t)n * dp));
+    CK(cudaMemcpy2D(Xd.p, dp * sizeof(float), X, d * sizeof(float), d * sizeof(float), n, cudaMemcpyHostToDevice));
+    k_norms<<<nb, 256>>>(Xd.p, n, d, dp, RN.p);
+    CK(cudaDeviceSynchronize());
+    st[0] = ns_since(t0);
+    t0 = std::chrono::steady_clock::now();
+    Dev<int32_t> a1(n);
+    const int Ct = C1 < 2 ? C : C1;  // one level: C centres over all rows
+    if (Ct < 2) {
+        CK(cudaMemset(a1.p, 0, sizeof(int32_t) * n));
+    } else {
+        const int64_t ms = std::min<int64_t>(32 * (int64_t)Ct, n);
+        std::vector<int32_t> h(ms);
+        fy_sample(n, ms, 0x5C2B1E7ull, h.data());
+        Dev<int32_t> smp(ms);
+        up(smp.p, h.data(), ms);
+        kmeans(Xd.p, d, dp, RN.p, {0, ms}, smp.p, {0, Ct}, {0, n}, nullptr, a1.p, nb);
+    }
+    if (C1 < 2) {
+        *Cp = C;
+        CK(cudaMemcpy(asg, a1.p, sizeof(int32_t) * n, cudaMemcpyDeviceToHost));
+        st[1] = ns_since(t0);
+        return;
+    }
+    // the top clusters' rows (in row order) into cells of their own, all at once
+    Dev<int32_t> ord1(n), off1(C1 + 1);
+    bucket(a1.p, n, C1, ord1.p, off1.p, nb);
+    std::vector<int32_t> o1(C1 + 1);
+    CK(cudaMemcpy(o1.data(), off1.p, sizeof(int32_t) * (C1 + 1), cudaMemcpyDeviceToHost));
+    std::vector<int> base(C1 + 1, 0);
+    std::vector<int64_t> sp(C1 + 1, 0), ro(C1 + 1, 0);
+    for (int t = 0; t < C1; t++) {
+        const int m = o1[t + 1] - o1[t], c2 = m / cell, nc = m ? (c2 > 1 ? c2 : 1) : 0;
+        base[t + 1] = base[t] + nc;
+        sp[t + 1] = sp[t] + (m ? std::min<int64_t>(32 * (int64_t)nc, m) : 0);
+        ro[t + 1] = o1[t + 1];
+    }
+    std::vector<int32_t> loc(sp[C1]);
+#pragma omp parallel for schedule(dynamic, 1) num_threads(threads)
+    for (int t = 0; t < C1; t++) {
+        const int m = o1[t + 1] - o1[t];
+        if (!m) continue;
+        uint64_t s = 0x5C2B1E7ull + (uint64_t)(t + 1);
+        fy_sample(m, sp[t + 1] - sp[t], en_rand(&s), loc.data() + sp[t]);
+        for (int64_t i = sp[t]; i < sp[t + 1]; i++) loc[i] += o1[t];  // entries of ord1
+    }
+    Dev<int32_t> li(std::max<int64_t>(sp[C1], 1)), smp(std::max<int64_t>(sp[C1], 1)), a2(n);
+    if (sp[C1]) up(li.p, loc.data(), sp[C1]);
+    k_gather<<<nb, 256>>>(ord1.p, li.p, sp[C1], smp.p);
+    kmeans(Xd.p, d, dp, RN.p, sp, smp.p, base, ro, ord1.p, a2.p, nb);
+    k_scatter_i<<<nb, 256>>>(a2.p, ord1.p, n, a1.p);
+    CK(cudaGetLastError());
+    CK(cudaMemcpy(asg, a1.p, sizeof(int32_t) * n, cudaMemcpyDeviceToHost));
+    *Cp = base[C1];
+    st[1] = ns_since(t0);
+}
+
 // The search of the groups ga .. gb on device dev (-1: the current one), see search(); stats as there.
 void run(int dev, const std::vector<int4> &grp, int ga, int gb, const float *X, int64_t n, int d, int k,
          const int32_t *qid, const int32_t *co, int C, const float *cen, const int32_t *nbr, int M, int64_t R,
@@ -921,6 +1214,19 @@ extern "C" int eng_device_count(void) {
         return 0;
     }
     return n;
+}
+
+// The cells of the approximate search on device dev (-1: the current one); see cells() above. Returns 0, or -1 with
+// the reason in err.
+extern "C" int eng_cells(const float *X, int64_t n, int d, int cell, int threads, int dev, int32_t *asg, int *Cp,
+                         int64_t *stats, char *err, int errlen) {
+    try {
+        cells(X, n, d, cell, threads, dev, asg, Cp, stats);
+        return 0;
+    } catch (const std::exception &e) {
+        snprintf(err, errlen, "%s", e.what());
+        return -1;
+    }
 }
 
 // The search on the devices devs (ndev 0: the current one); see search() above. Returns 0, or -1 with the reason in
