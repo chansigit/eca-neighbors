@@ -576,6 +576,27 @@ int8 v4 build against float32 v3 at 24 threads: 16 % faster on t1m, 32 % on t10m
 the last digit. Not run here: Annoy and ParlayANN (below, at 4 threads), brisc (S0's list); faiss HNSW and
 NN-descent lost at 4 threads already (S2-S4 table).
 
+**The same on Sapphire Rapids** (`runs/rivals6.sh`, job 55041020, 2026-12-08, bigmem sh04-01n16, Xeon Platinum 8462Y+,
+32 cores of its 64 (bigmem's 256 GB minimum), the same snapshot, runs and settings; eca the median of 3):
+
+| t1m | wall | recall | t10m | wall | recall |
+|---|---|---|---|---|---|
+| eca 0.90 | 0.47 | 0.9006 | eca 0.90 | 7.33 | 0.8986 |
+| eca 0.95 (v4, int8) | 0.50 (0.6) | 0.9493 | eca 0.95 (v4, int8) | 8.38 (5.4) | 0.9496 |
+| eca 0.95, v3 (float32) | 0.63 (0.8) | 0.9493 | eca 0.95, v3 (float32) | 13.27 (6.7) | 0.9496 |
+| eca 0.99 | 0.63 | 0.9903 | eca 0.99 | 12.53 | 0.9901 |
+| eca exact, v4 / v3 | 3.43 / 4.67 | 1 | | | |
+| pynndescent 0.8.0, defaults | 6.26 (1.4) | 0.9129 | pynndescent | 39.9 (8.3) | 0.7960 |
+| faiss IVF-Flat nprobe 8 / 16 / 32 | 12.9 / 12.9 / 15.0 (1.7-2.0) | 0.910 / 0.980 / 0.997 | faiss IVF nprobe 8 / 16 / 32 | 171 / 255 / 380 (10-11) | 0.830 / 0.939 / 0.986 |
+| hnswlib M 16 efc 100, ef 24 / 48 | 8.84 / 9.96 (1.4) | 0.923 / 0.970 | hnswlib ef 24 / 48 | 120 / 135 (13) | 0.825 / 0.904 |
+
+At 0.95 on t1m: 12.5x faster than pynndescent (at 0.913), 20x than hnswlib (0.970), 26x than faiss IVF (0.980); our
+0.99 is 24x faster than faiss's 0.997. On t10m: pynndescent 4.8x slower at 0.796, hnswlib 16x slower at 0.904,
+faiss 30x slower at 0.939, and at 0.986 30x slower than our 0.99. The int8 v4 build against float32 v3 here (two
+512-bit FMA units, where Zen 4 has one): 21 % faster on t1m, 37 % on t10m, the exact search 27 %. Against the 24 Zen 4
+cores: eca 0.95 0.58 -> 0.50 s on t1m, 10.37 -> 8.38 s on t10m, 0.99 18.07 -> 12.53 s; pynndescent was slower here
+(2.89 -> 6.26 s on t1m), the others faster. The fastest on both CPUs at every recall measured.
+
 **Annoy 1.17.3** (`runs/annoy1.txt`, dev EPYC 8224P, 4 threads, t1m, k 15, end to end; job 55077265). Annoy has no
 batch query: bench_ann.py now splits the rows over the threads (its query releases the GIL: 100k rows 2.36 s on 1
 thread, 0.69 s on 4). eca (37589e4) in the same allocation: 0.95 2.94 s (recall 0.9493), 0.99 4.16 s (0.9903).
