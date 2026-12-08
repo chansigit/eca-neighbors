@@ -114,7 +114,8 @@ __global__ void k_norms(const float *A, int64_t m, int d, float *out) {
     }
 }
 
-__device__ __forceinline__ long long wsum(long long v) {
+template <class T>
+__device__ __forceinline__ T wsum(T v) {
     for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(FULL, v, o);
     return v;
 }
@@ -123,16 +124,17 @@ __device__ __forceinline__ long long wsum(long long v) {
 // nbr[c M + j - 1]), W words a row (rows from pbase), for the groups g0 .. g1. A block per group, a warp per row. The
 // bound: en_bounds' operations (the dot product a chain of fused multiply-adds in dimension order, then (|c|^2 +
 // |q|^2) - 2 a in one rounding, then in double the error bound off, the square root, rounded down to a float). The
-// cells nearest first by (bound, cell) until they hold R rows: K, the smallest key whose cells up to it hold R rows,
-// found bit by bit (all of them when they hold fewer).
+// cells nearest first by (bound, cell) until they hold R rows: up to F, the smallest bound whose cells up to it hold R
+// rows, found bit by bit (the bounds are >= 0: their bits order as they do; all cells when they hold fewer), and of
+// the cells at F those up to cell I, found the same way when there are several.
 __global__ void k_cells(const float *__restrict__ Xs, const float *__restrict__ QN, const float *__restrict__ cen,
                         const float *__restrict__ CN, const int32_t *__restrict__ co, const int32_t *__restrict__ nbr,
                         int d, int M, int64_t R, double mc, const int4 *__restrict__ grp, int g0, int g1, int64_t pbase,
                         int W, uint32_t *__restrict__ sel, unsigned long long *__restrict__ stat) {
     extern __shared__ __align__(16) unsigned char sh[];
     const int nc = M + 1, lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
-    unsigned long long *keys = (unsigned long long *)sh + (size_t)warp * nc;  // lane-strided: each lane its own
-    int32_t *cl = (int32_t *)((unsigned long long *)sh + (size_t)nw * nc), *cn = cl + nc;
+    uint32_t *fb = (uint32_t *)sh + (size_t)warp * nc;  // the bounds' bits, lane-strided: each lane its own
+    int32_t *cl = (int32_t *)sh + (size_t)nw * nc, *cn = cl + nc;
     long long rows = 0;
     for (int g = g0 + blockIdx.x; g < g1; g += gridDim.x) {
         const int4 G = grp[g];
@@ -157,18 +159,33 @@ __global__ void k_cells(const float *__restrict__ Xs, const float *__restrict__ 
                 const double s = __dsqrt_rn(fmax(lo, 0.0));
                 float f = __double2float_rn(s);
                 if ((double)f > s) f = __uint_as_float(__float_as_uint(f) - 1u);  // f > 0 there
-                keys[j] = (unsigned long long)__float_as_uint(f) << 32 | (uint32_t)b;
+                fb[j] = __float_as_uint(f);
             }
-            unsigned long long K = 0;
-            for (int bit = 63; bit >= 0; bit--) {
-                const unsigned long long T = K | ((1ull << bit) - 1);
-                long long h = 0;
-                for (int j = lane; j < nc; j += 32) h += keys[j] <= T ? cn[j] : 0;
-                if (wsum(h) < R) K |= 1ull << bit;
+            uint32_t F = 0, I = 0xffffffffu;
+            for (int bit = 30; bit >= 0; bit--) {
+                const uint32_t T = F | ((1u << bit) - 1);
+                int h = 0;
+                for (int j = lane; j < nc; j += 32) h += fb[j] <= T ? cn[j] : 0;
+                if (wsum(h) < R) F |= 1u << bit;
+            }
+            int below = 0, at = 0;
+            for (int j = lane; j < nc; j += 32) {
+                below += fb[j] < F ? cn[j] : 0;
+                at += fb[j] == F;
+            }
+            below = wsum(below);
+            if (wsum(at) > 1) {
+                I = 0;
+                for (int bit = 30; bit >= 0; bit--) {
+                    const uint32_t T = I | ((1u << bit) - 1);
+                    int h = 0;
+                    for (int j = lane; j < nc; j += 32) h += fb[j] == F && (uint32_t)cl[j] <= T ? cn[j] : 0;
+                    if (below + wsum(h) < R) I |= 1u << bit;
+                }
             }
             for (int j0 = 0; j0 < nc; j0 += 32) {
                 const int j = j0 + lane;
-                const bool tk = j < nc && keys[j] <= K;
+                const bool tk = j < nc && (fb[j] < F || (fb[j] == F && (uint32_t)cl[j] <= I));
                 if (tk) rows += cn[j];
                 const unsigned m = __ballot_sync(FULL, tk);
                 if (!lane) sel[(p - pbase) * W + (j0 >> 5)] = m;
@@ -630,10 +647,11 @@ void search(const float *X, int64_t n, int d, int k, const int32_t *qid, const i
     CK(cudaGetDeviceProperties(&pr, dev));
     const int nc = M + 1, W = (nc + 31) / 32, B = ((2 * (k + 1) + 64) + 15) / 16 * 16, cap = B + TC;
     const double mc = (4.0 * d + 8.0) * std::ldexp(1.0, -24);
-    // k_cells: a warp's keys and the cells in shared memory
+    // k_cells: a warp's bounds and the cells in shared memory
     const size_t cell_sh = 8 * (size_t)nc;
-    const int nw1 = (int)std::min<size_t>(8, (48 * 1024 - cell_sh) / cell_sh);
-    if (cell_sh * 2 > 48 * 1024) throw std::runtime_error("eca-neighbors CUDA: more neighbour cells than the GPU search takes (3,071)");
+    if (cell_sh + 4 * (size_t)nc > 48 * 1024)
+        throw std::runtime_error("eca-neighbors CUDA: more neighbour cells than the GPU search takes (4,095)");
+    const int nw1 = (int)std::min<size_t>(8, (48 * 1024 - cell_sh) / (4 * (size_t)nc));
     const size_t search_sh = 4 * (size_t)W + 16 * (size_t)QG + 4 * (size_t)NW * cap;
     if (search_sh > 32 * 1024) throw std::runtime_error("eca-neighbors CUDA: k too large for the GPU search");
 
@@ -708,7 +726,7 @@ void search(const float *X, int64_t n, int d, int k, const int32_t *qid, const i
         while (g1 < G && grp[g1].z - grp[g0].y <= brows) g1++;
         const int64_t pbase = grp[g0].y, rows = grp[g1 - 1].z - pbase;
         auto t1 = std::chrono::steady_clock::now();
-        k_cells<<<std::min(g1 - g0, pr.multiProcessorCount * 16), 32 * nw1, (size_t)nw1 * cell_sh + cell_sh>>>(
+        k_cells<<<std::min(g1 - g0, pr.multiProcessorCount * 16), 32 * nw1, (size_t)nw1 * 4 * nc + cell_sh>>>(
             Xs.p, QN.p, cend.p, CN.p, cod.p, nbrd.p, d, M, R, mc, grpd.p, g0, g1, pbase, W, seld.p, stat.p + 7);
         CK(cudaGetLastError());
         CK(cudaDeviceSynchronize());

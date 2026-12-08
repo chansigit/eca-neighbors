@@ -23,6 +23,33 @@ Machine: the session's allocation on sh02-06n71 (Intel Xeon Gold 5118, 2.3 GHz, 
 with other jobs: the load is printed with every line. CPU seconds (process time) are the stable number; wall clock
 moves with the load.
 
+## 0.0.4: GPU search (2026-12-07, branch `gpu`)
+
+Owner 2026-12-07: the approximate search on the GPU, the same index and calibration as the CPU's, rival cuVS. The
+CPU builds the index and calibrates (`_core.plan`); `_gpu.cu` chooses each row's cells and searches them; the result
+must be the CPU's bit for bit. Runs in `runs/eca-neighbors-gpu-20261207/` (build.sh: nvcc 12.8 + gcc 12.4, then the
+extension in the trixie image; bench_gpu.py: plan + GPU search, recall, and with `cpu` the CPU's search of the same
+input compared). Machine: the dev partition's GPU, a MIG slice of an A30 (14 SMs, 28 blocks of the search; about 2.6
+TFLOPS float32), and 4 cores of an EPYC 7543P (Zen 3; the CPU's plan and its comparison search). k 15, Tahoe
+nested subsets (t1m: 1,067,882 rows, t10m: 10,014,612 rows, 50 PCs).
+
+| build | what | data | recall | plan s | GPU search s | own pairs | total s | CPU search s | same as CPU |
+|---|---|---|---|---|---|---|---|---|---|
+| g1 | groups of 64 rows of one cell, the union of their cells | t1m | 0.95 | 0.74 | 1.95 | 0.357 | 2.97 | 3.21 | yes |
+| g1 | | t1m | 0.99 | 0.74 | 2.77 | 0.541 | 3.79 | | |
+| g1 | | t10m | 0.95 | 7.10 | 62.8 | 0.297 | 73.3 | 77.3 | yes |
+| g1 | | t10m | 0.99 | 7.35 | 100.3 | 0.412 | 112.5 | | |
+| g2 | groups of up to 512 rows; a cell searched by the rows that chose it only | t1m | 0.95 | 0.74 | 1.25 | 0.696 | 2.28 | 3.22 | yes |
+| g2 | | t1m | 0.99 | 0.74 | 1.96 | 0.807 | 2.99 | | |
+| g2 | | t10m | 0.95 | 7.16 | 28.5 | 0.687 | 38.9 | | |
+
+"own pairs" = the fraction of the computed pairs that belong to a row's own chosen cells (the rest is tile padding and
+cells chosen by other rows of the group). g1 computed each group's union of cells for all its 64 rows: two thirds of
+its work was wasted. g2 lists, per cell, the rows that chose it (in shared memory) and tiles only those: 2.2x faster
+on t10m. Total = plan (CPU: index 4.6 s, calibration 2.5 s on t10m) + GPU (upload and sort 0.4 s, cells 2.1 s,
+search, results 0.4 s). The search runs at about a quarter of the slice's float32 peak; next: the dot products on the
+tensor cores.
+
 ## 0.0.3: approximate search (2026-12-06, branch `approx`)
 
 Owner 2026-12-06: the next version adds an approximate search, the fastest anywhere at the same recall; default
