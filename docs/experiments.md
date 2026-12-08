@@ -69,6 +69,10 @@ nested subsets (t1m: 1,067,882 rows, t10m: 10,014,612 rows, 50 PCs).
 | c4 | same build, ECA_NEIGHBORS_CUDA_TF32=0 | t1m | 0.95 | 0.17 | 0.770 | 0.696 | 1.12 | | |
 | c4 | | t1m | 0.99 | 0.17 | 0.795 | 0.807 | 1.15 | | |
 | c4 | | t10m | 0.95 | 1.48 | 12.3 | 0.687 | 15.5 | 76.5 | yes |
+| s8 | the search's tiles of whole rows by cp.async, its tightenings spread, groups of 1,024 rows (below) | t1m | 0.95 | 0.17 | 0.396 | 0.755 | 0.76 | 3.10 | yes |
+| s8 | same build, ECA_NEIGHBORS_CUDA_TF32=0 | t1m | 0.95 | 0.17 | 0.703 | 0.755 | 1.06 | | |
+| s8 | | t1m | 0.99 | 0.17 | 0.648 | 0.854 | 1.01 | | |
+| s8 | | t10m | 0.95 | 1.49 | 9.62 | 0.764 | 12.9 | 76.4 | yes |
 
 "own pairs" = the fraction of the computed pairs that belong to a row's own chosen cells (the rest is tile padding and
 cells chosen by other rows of the group). g1 computed each group's union of cells for all its 64 rows: two thirds of
@@ -214,6 +218,50 @@ t10m: calibration rows 0.79 -> 0.46 s (`k_cand` 396 ms, then two rounds of 33 ms
 search's upload 0.51 -> 0.07 s, total 16.4 -> 15.5 s (the CPU 76.5 s), the same result. Left at t10m: the plan 1.48 s
 (upload 0.26, k-means 0.39, index 0.10, calibration rows 0.46, budget on the CPU 0.26), cells 0.91, the search 12.3 s
 (79 % of the total), results 0.45.
+
+Rejected for the search: the triangle prefix within the cells searched (`k_search` computes every row of a chosen
+cell; the CPU's exact search computes only the prefix by rho). `passing4.py`, t10m, 1,000 random rows, R 18,224: a row
+searches 28.0 cells, 18,611 rows; the prefix (rho >= |q - c| - r) keeps 99.7 % of them with r the own cell's k-th
+distance, 99.6 % with the k-th so far (cells in the order searched) and 99.6 % even with the final k-th. In 50
+dimensions a cell's rows are all about as far from its centre as a row near it: the bound prunes the exact search's
+far cells (2.75 % kept, above), nothing among the nearest ones.
+
+### The search again (s1 to s6, t1m 0.95, `exp.sh`)
+
+ncu of c4's search (`prof.sh`, 300,000 rows of t1m, 92.4 ms; issue slots busy 43 %, occupancy 25 %), by the warp
+instructions: kth 22 %, the TF32 staging with its conversions 22 %, the pair test and the fragments' epilogue 20 %,
+the tensor-core loop 10 %, the checks for tightening 5 %, compaction 5 %, the final double-precision step 7 %; stalls:
+global loads 29 %, fixed latency 18 %, shared loads 13 %, barriers 13 %. A tile computes 64 x 128 pairs in 7 steps of 8
+dimensions: the tensor cores do little of the work.
+
+| build | change | search s | kept (M) | tightenings (M) |
+|---|---|---|---|---|
+| c4 | g19's search | 0.462 | 459 | 2.60 |
+| s1 | the candidates' differences from their cell's centre in TF32 computed once (`k_resid`: Rt, n x dp, and their squared norms) and copied by cp.async, whole rows, 64 a chunk, the next chunk's copy during this one's test; the tile's rows staged once a cell, not once a chunk | 0.483 | 462 | 3.02 |
+| s2a | s1, the first tightening once 128 candidates are in, as before (s1 tightened after the first 64) | 0.475 | 451 | 2.61 |
+| s2b | s2a, chunks of 128 rows (warps 2 x 4 of 32 x 32) | 0.426 | 467 | 2.53 |
+| s3 | s2b, the rows to tighten listed by every warp (then a barrier) and spread evenly: the j-th by warp j mod 8 (before: the rows of the tile round robin, often one warp's) | **0.406** | 467 | 2.53 |
+| s4k8 | s3, 8 kth bits during the search (10 at the end) | 0.402 | 472 | 2.56 (2 last resorts) |
+| s4k6 | 6 bits | 0.406 | 490 | 2.71 (1,828) |
+| s4k4 | 4 bits | 0.913 | 513 | 2.89 (652,414) |
+| s5 | s3, a thread's 8 candidates of a row tested into a mask, one atomicAdd a row, predicated stores | 0.449 | 467 | 2.53 |
+| s6 | s3, NaN norms past a chunk's end (no check of the column a pair) | 0.404 | 467 | 2.53 |
+| s7 | s6, kth's keys past m all ones (no check a key and round); the copies without a division | 0.407 | 467 | 2.53 |
+| s8 | s7, groups of up to 1,024 rows (512 split most cells in two: 3,198 groups of 2,066 cells, now 2,213); own pairs 0.696 -> 0.755 | **0.395** | 467 | 2.53 |
+
+ncu of s6 (82.2 ms, c4 92.4 ms; 3.0 G warp instructions, c4 3.44 G): kth 24 % of the instructions, the copies and the
+tile's staging 14 %, the test with its atomics 16 %, the epilogue 10 %, the tensor-core loop 9 %; stalls: global loads
+24 %, fixed latency 23 %, barriers 12 %, shared loads 12 %; issue slots busy 42 %. s7 removed instructions without a
+change in time: the search waits on latency (the buffers' loads in kth and compaction, the final step's rows, the
+atomics' results) and on barriers, not on issue.
+
+s8 on t10m (`tb3.sh`): search 12.3 -> 9.62 s, total 15.5 -> 12.9 s; 0.99 on t1m: total 1.15 -> 1.01 s; every row the
+same as the CPU's (t1m, t10m), 24 passed.
+
+s1 alone was slower: smaller chunks, more barriers, and the first tightening after 64 candidates (a looser threshold,
+16 % more tightenings). Rejected: fewer kth bits during the search (s4: 1 % at 8 bits for 2 last resorts; 6 and 4 keep
+more and fall to the last resort), the masked test (s5: the predicated stores cost more than the branches they
+replace; 12 bytes spilled).
 
 ### cuVS 26.10 on the same GPU (2026-12-07, `cuvs.sh`, `bench_cuvs.py`, job 55100720)
 
