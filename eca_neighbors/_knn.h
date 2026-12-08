@@ -1320,6 +1320,92 @@ static int32_t *en_cell_nbrs(const en_index *ix, int M, int threads) {
     return nbr;
 }
 
+/* en_knn's first part: the index and, for the approximate search, each cell's *Mp neighbour cells (*nbrp) and the row
+ * budget *Rp (0: the exact search, *nbrp NULL). Returns 0, or -1 when out of memory; the caller frees ix and *nbrp
+ * either way. */
+static int en_prep(const float *X, int n, int d, int k, int threads, int cell, int approx, double recall,
+                   int64_t budget, int *Mp, en_index *ix, int32_t **nbrp, int64_t *Rp, int64_t *st) {
+    int M = *Mp;
+    *nbrp = NULL;
+    *Rp = 0;
+    if (en_index_build(X, n, d, cell, approx, threads, ix)) return -1; /* ix zeroed: freeing it again is a no-op */
+    st[3] = ix->C;
+    if (approx && M > ix->C - 1) M = ix->C - 1;
+    if (approx && M >= 1) {
+        double tc = en_now(), pred = 0;
+        if (budget > 0) {
+            if (!(*nbrp = en_cell_nbrs(ix, M, threads))) return -1;
+            *Rp = budget;
+        } else {
+            int c = en_calibrate(ix, X, k, threads, nbrp, &M, recall, Rp, &pred);
+            if (c < 0) return -1;
+            if (c > 0) *Rp = 0;
+        }
+        st[10] = (int64_t)(pred * 1e6);
+        st[11] = (int64_t)((en_now() - tc) * 1e9);
+        st[12] = M;
+        if (*Rp >= n) *Rp = 0;
+        if (!*Rp) {
+            free(*nbrp);
+            *nbrp = NULL;
+            st[10] = 1000000;
+        }
+    }
+    st[9] = *Rp;
+    *Mp = M;
+    return 0;
+}
+
+/* The approximate search's plan for another device (eca_neighbors' GPU search, _gpu.cu): en_knn's index and
+ * calibration, then the row at each sorted position (qid, n, the caller's) and, malloc'ed for the caller to free,
+ * the cell offsets in sorted positions (*cop, C + 1) and the centres (*cenp, C x d), and each cell's *Mp neighbour
+ * cells (*nbrp, C x *Mp). *Rp 0: the exact search, *nbrp NULL. Returns 0, or -1 when out of memory. */
+static int en_plan(const float *X, int n, int d, int k, int threads, int cell, double recall, int64_t budget, int M,
+                   int32_t *qid, int *Cp, int32_t **cop, float **cenp, int32_t **nbrp, int *Mp, int64_t *Rp,
+                   int64_t *stats) {
+    if (threads < 1) threads = 1;
+    if (cell < 16) cell = 16;
+    en_lut_init();
+#if defined(__linux__) && defined(_OPENMP)
+    cpu_set_t pin_set;
+    const int pinned = en_pin(threads, &pin_set);
+#endif
+    int ret = -1;
+    int64_t st[EN_NSTATS] = {0}, R = 0;
+    double t0 = en_now();
+    en_index ix;
+    int32_t *nbr = NULL;
+    *cop = NULL;
+    *cenp = NULL;
+    *nbrp = NULL;
+    if (en_prep(X, n, d, k, threads, cell, 1, recall, budget, &M, &ix, &nbr, &R, st)) goto done;
+    if (!(*cop = malloc(sizeof(int32_t) * (ix.C + 1))) || !(*cenp = malloc(sizeof(float) * (size_t)ix.C * d))) goto done;
+    memcpy(qid, ix.qid, sizeof(int32_t) * n);
+    memcpy(*cop, ix.co, sizeof(int32_t) * (ix.C + 1));
+    memcpy(*cenp, ix.cen, sizeof(float) * (size_t)ix.C * d);
+    *Cp = ix.C;
+    *Mp = M;
+    *Rp = R;
+    *nbrp = nbr;
+    nbr = NULL;
+    st[5] = (int64_t)((en_now() - t0) * 1e9) - st[11];
+    ret = 0;
+done:
+    if (ret) {
+        free(*cop);
+        free(*cenp);
+        *cop = NULL;
+        *cenp = NULL;
+    }
+    if (stats) memcpy(stats, st, sizeof(st));
+    en_index_free(&ix);
+    free(nbr);
+#if defined(__linux__) && defined(_OPENMP)
+    if (pinned) en_unpin(threads, &pin_set);
+#endif
+    return ret;
+}
+
 /* Returns 0, or -1 when out of memory. Output, n x k (input order): each row's k nearest other rows nearest first
  * and their distances, into idx/dist (int64, double) or idx32/dist32 (int32, float); or, with neither, counts: n
  * int32, how many of each row's k nearest other rows are marked (marked: n bytes, 0 or 1), the candidates certainly
@@ -1344,26 +1430,7 @@ static int en_knn(const float *X, int n, int d, int k, int threads, int cell, in
     int *blk = NULL;
     int32_t *nbr = NULL;
     int64_t R = 0;
-    if (en_index_build(X, n, d, cell, approx, threads, &ix)) goto done; /* ix zeroed: freeing it again is a no-op */
-    st[3] = ix.C;
-    if (approx && M > ix.C - 1) M = ix.C - 1;
-    if (approx && M >= 1) {
-        double tc = en_now(), pred = 0;
-        if (budget > 0) {
-            if (!(nbr = en_cell_nbrs(&ix, M, threads))) goto done;
-            R = budget;
-        } else {
-            int c = en_calibrate(&ix, X, k, threads, &nbr, &M, recall, &R, &pred);
-            if (c < 0) goto done;
-            if (c > 0) R = 0;
-        }
-        st[10] = (int64_t)(pred * 1e6);
-        st[11] = (int64_t)((en_now() - tc) * 1e9);
-        st[12] = M;
-        if (R >= n) R = 0;
-        if (!R) { free(nbr); nbr = NULL; st[10] = 1000000; }
-    }
-    st[9] = R;
+    if (en_prep(X, n, d, k, threads, cell, approx, recall, budget, &M, &ix, &nbr, &R, st)) goto done;
     if ((nblk = en_blocks(&ix, NULL, n, &blk, &maxnr)) < 0) goto done;
     st[5] = (int64_t)((en_now() - t0) * 1e9) - st[11];
     ret = en_search(&ix, X, k, threads, nblk, blk, maxnr, NULL, nbr, M, R, NULL, idx, dist, idx32, dist32, marked,

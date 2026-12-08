@@ -7,6 +7,7 @@ cimport numpy as cnp
 
 cnp.import_array()
 from libc.stdint cimport int32_t, int64_t, uint8_t
+from libc.stdlib cimport free
 
 
 cdef extern from "_knn.h" nogil:
@@ -14,6 +15,38 @@ cdef extern from "_knn.h" nogil:
     int en_knn(const float *X, int n, int d, int k, int threads, int cell, int approx, double recall,
                int64_t budget, int M, int64_t *idx, double *dist, int32_t *idx32, float *dist32,
                const uint8_t *marked, int32_t *counts, int64_t *stats)
+    int en_plan(const float *X, int n, int d, int k, int threads, int cell, double recall, int64_t budget, int M,
+                int32_t *qid, int *Cp, int32_t **cop, float **cenp, int32_t **nbrp, int *Mp, int64_t *Rp,
+                int64_t *stats)
+
+
+def plan(const float[:, ::1] X, int k, int threads, int cell, double recall=0.95, int64_t budget=0, int ncells=64):
+    """The approximate search's plan for the GPU (en_plan in _knn.h): (qid int32 n: the row at each sorted position,
+    co int32 C + 1: the cell offsets, cen float32 C x d: the centres, nbr int32 C x M: each cell's neighbour cells,
+    R: the row budget, stats). R 0: the exact search, nbr None."""
+    cdef int n = X.shape[0], d = X.shape[1], C = 0, M = 0, ret
+    cdef int64_t R = 0
+    cdef int32_t *co = NULL
+    cdef int32_t *nbr = NULL
+    cdef float *cen = NULL
+    qid = np.empty(n, dtype=np.int32)
+    stats = np.zeros(EN_NSTATS, dtype=np.int64)
+    cdef int32_t[::1] q = qid
+    cdef int64_t[::1] s = stats
+    with nogil:
+        ret = en_plan(&X[0, 0], n, d, k, threads, cell, recall, budget, ncells, &q[0], &C, &co, &cen, &nbr, &M, &R,
+                      &s[0])
+    if ret:
+        raise MemoryError("eca_neighbors: out of memory in the neighbour search")
+    try:
+        coa = np.asarray(<int32_t[:C + 1]> co).copy()
+        cena = np.asarray(<float[:C, :d]> cen).copy()
+        nbra = np.asarray(<int32_t[:C, :M]> nbr).copy() if nbr != NULL else None
+    finally:
+        free(co)
+        free(cen)
+        free(nbr)
+    return qid, coa, cena, nbra, R, stats
 
 
 def knn(const float[:, ::1] X, int k, int threads, int cell, bint compact=False, bint approx=False,

@@ -1,0 +1,601 @@
+// eca-neighbors' approximate search on an NVIDIA GPU (0.0.4). The CPU builds the index and calibrates the row budget
+// (en_plan in _knn.h); here each row chooses its cells as en_search does (the lower bounds of its distance to its
+// cell's centre and to its M neighbour cells' by the same float and double operations, nearest first by (bound,
+// cell) until they hold R rows) and gets the exact k nearest among their rows (the squared distance summed in double,
+// ties to the lower row): the same neighbours and distances as knn(approx=True) on the CPU, bit for bit.
+//
+// The search: groups of up to TQ rows of one cell, a thread block each (taken from a counter; a group is searched
+// whole by one block, so the result does not depend on the schedule), go through the union of their rows' cells, TC
+// candidate rows at a time: float32 dot products in shared-memory tiles; a candidate is kept when its cell is one of
+// the row's own and its distance's lower bound (the float32 estimate minus en_search's error bound) is within the
+// row's threshold tau. A row's candidates gather in a buffer; when it fills, tau becomes the k-th smallest upper bound
+// and the candidates beyond it go (en_tighten). Last, those within the k-th smallest upper bound are ranked by their
+// double distance. The float32 part only filters: its order of operations does not change the result.
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cfloat>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+void check(cudaError_t e, const char *what) {
+    if (e != cudaSuccess) throw std::runtime_error(std::string("eca-neighbors CUDA: ") + what + ": " + cudaGetErrorString(e));
+}
+#define CK(x) check((x), #x)
+
+constexpr int TQ = 64;   // rows of one cell per group (a block)
+constexpr int TC = 128;  // candidate rows per tile
+constexpr int DK = 8;    // dimensions per step of a tile
+constexpr int NT = 256;  // threads per block of the search: 16 x 16, each 4 rows x 8 candidates
+constexpr int NW = NT / 32;
+constexpr unsigned FULL = 0xffffffffu;
+
+template <class T>
+struct Dev {  // device memory, freed with the object
+    T *p = nullptr;
+    explicit Dev(size_t n) {
+        if (n) check(cudaMalloc(&p, n * sizeof(T)), ("cudaMalloc of " + std::to_string(n * sizeof(T)) + " bytes").c_str());
+    }
+    ~Dev() { if (p) cudaFree(p); }
+    Dev(const Dev &) = delete;
+    Dev &operator=(const Dev &) = delete;
+};
+
+template <class T>
+struct Pinned {  // page-locked host memory
+    T *p = nullptr;
+    explicit Pinned(size_t n) { if (n) CK(cudaMallocHost(&p, n * sizeof(T))); }
+    ~Pinned() { if (p) cudaFreeHost(p); }
+    Pinned(const Pinned &) = delete;
+    Pinned &operator=(const Pinned &) = delete;
+};
+
+template <class T>
+void up(T *dst, const T *src, size_t n) { CK(cudaMemcpy(dst, src, n * sizeof(T), cudaMemcpyHostToDevice)); }
+
+__global__ void k_inverse(const int32_t *qid, int64_t n, int32_t *pos) {
+    for (int64_t p = blockIdx.x * (int64_t)blockDim.x + threadIdx.x; p < n; p += (int64_t)gridDim.x * blockDim.x)
+        pos[qid[p]] = (int32_t)p;
+}
+
+// rows i0 .. i0 + m of X (Xc) to their sorted positions in Xs
+__global__ void k_scatter(const float *Xc, int64_t i0, int64_t m, int d, const int32_t *pos, float *Xs) {
+    const int64_t tot = m * d;
+    for (int64_t e = blockIdx.x * (int64_t)blockDim.x + threadIdx.x; e < tot; e += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t i = e / d;
+        Xs[(int64_t)pos[i0 + i] * d + (e - i * d)] = Xc[e];
+    }
+}
+
+// squared norms summed in double, rounded to float (en_norm)
+__global__ void k_norms(const float *A, int64_t m, int d, float *out) {
+    for (int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x; i < m; i += (int64_t)gridDim.x * blockDim.x) {
+        const float *x = A + i * d;
+        double s = 0;
+        for (int t = 0; t < d; t++) {
+            const double v = x[t];
+            s = __dadd_rn(s, __dmul_rn(v, v));
+        }
+        out[i] = __double2float_rn(s);
+    }
+}
+
+__device__ __forceinline__ long long wsum(long long v) {
+    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(FULL, v, o);
+    return v;
+}
+
+// Each row's cells as en_search chooses them: one bit per candidate cell j of the row's cell c (j 0: c, j > 0:
+// nbr[c M + j - 1]), W words a row (rows from pbase), for the groups g0 .. g1. A block per group, a warp per row. The
+// bound: en_bounds' operations (the dot product a chain of fused multiply-adds in dimension order, then (|c|^2 +
+// |q|^2) - 2 a in one rounding, then in double the error bound off, the square root, rounded down to a float). The
+// cells nearest first by (bound, cell) until they hold R rows: K, the smallest key whose cells up to it hold R rows,
+// found bit by bit (all of them when they hold fewer).
+__global__ void k_cells(const float *__restrict__ Xs, const float *__restrict__ QN, const float *__restrict__ cen,
+                        const float *__restrict__ CN, const int32_t *__restrict__ co, const int32_t *__restrict__ nbr,
+                        int d, int M, int64_t R, double mc, const int4 *__restrict__ grp, int g0, int g1, int64_t pbase,
+                        int W, uint32_t *__restrict__ sel, unsigned long long *__restrict__ stat) {
+    extern __shared__ __align__(16) unsigned char sh[];
+    const int nc = M + 1, lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    unsigned long long *keys = (unsigned long long *)sh + (size_t)warp * nc;  // lane-strided: each lane its own
+    int32_t *cl = (int32_t *)((unsigned long long *)sh + (size_t)nw * nc), *cn = cl + nc;
+    long long rows = 0;
+    for (int g = g0 + blockIdx.x; g < g1; g += gridDim.x) {
+        const int4 G = grp[g];
+        __syncthreads();
+        for (int j = threadIdx.x; j < nc; j += blockDim.x) {
+            const int b = j ? nbr[(int64_t)G.x * M + j - 1] : G.x;
+            cl[j] = b;
+            cn[j] = co[b + 1] - co[b];
+        }
+        __syncthreads();
+        for (int p = G.y + warp; p < G.z; p += nw) {
+            const float *q = Xs + (int64_t)p * d;
+            const float nq = QN[p];
+            for (int j = lane; j < nc; j += 32) {
+                const int b = cl[j];
+                const float *y = cen + (int64_t)b * d;
+                float a = 0.f;
+                for (int t = 0; t < d; t++) a = __fmaf_rn(q[t], y[t], a);
+                const float cb = CN[b];
+                const float w = __fmaf_rn(-2.f, a, __fadd_rn(cb, nq));
+                const double lo = __dsub_rn((double)w, __dmul_rn(mc, __dadd_rn((double)nq, (double)cb)));
+                const double s = __dsqrt_rn(fmax(lo, 0.0));
+                float f = __double2float_rn(s);
+                if ((double)f > s) f = __uint_as_float(__float_as_uint(f) - 1u);  // f > 0 there
+                keys[j] = (unsigned long long)__float_as_uint(f) << 32 | (uint32_t)b;
+            }
+            unsigned long long K = 0;
+            for (int bit = 63; bit >= 0; bit--) {
+                const unsigned long long T = K | ((1ull << bit) - 1);
+                long long h = 0;
+                for (int j = lane; j < nc; j += 32) h += keys[j] <= T ? cn[j] : 0;
+                if (wsum(h) < R) K |= 1ull << bit;
+            }
+            for (int j0 = 0; j0 < nc; j0 += 32) {
+                const int j = j0 + lane;
+                const bool tk = j < nc && keys[j] <= K;
+                if (tk) rows += cn[j];
+                const unsigned m = __ballot_sync(FULL, tk);
+                if (!lane) sel[(p - pbase) * W + (j0 >> 5)] = m;
+            }
+        }
+    }
+    rows = wsum(rows);
+    if (!lane && rows) atomicAdd(stat, (unsigned long long)rows);
+}
+
+// the r-th smallest (0-based) of S[0..m) (r < m), ranked by (value, place); the same in every lane of the warp
+__device__ float kth(const float *S, int m, int r) {
+    const int lane = threadIdx.x & 31;
+    float v = 0.f;
+    bool hit = false;
+    for (int e0 = 0; e0 < m; e0 += 32) {
+        const int e = e0 + lane;
+        const float u = e < m ? S[e] : 0.f;
+        int rk = 0;
+        for (int f = 0; f < m; f++) {
+            const float w = S[f];
+            rk += w < u || (w == u && f < e);
+        }
+        if (e < m && rk == r) {
+            v = u;
+            hit = true;
+        }
+    }
+    const unsigned b = __ballot_sync(FULL, hit);
+    return __shfl_sync(FULL, v, __ffs(b) - 1);
+}
+
+// the candidates with lower bound <= t moved to the front, in order; returns their number
+__device__ int compact(float *U, float *L, int32_t *P, int m, float t) {
+    const int lane = threadIdx.x & 31;
+    int j = 0;
+    for (int e0 = 0; e0 < m; e0 += 32) {
+        const int e = e0 + lane;
+        float u = 0.f, l = 0.f;
+        int32_t p = 0;
+        if (e < m) {
+            u = U[e];
+            l = L[e];
+            p = P[e];
+        }
+        const bool keep = e < m && l <= t;
+        const unsigned b = __ballot_sync(FULL, keep);
+        if (keep) {
+            const int o = j + __popc(b & ((1u << lane) - 1));
+            U[o] = u;
+            L[o] = l;
+            P[o] = p;
+        }
+        j += __popc(b);
+        __syncwarp();
+    }
+    return j;
+}
+
+// en_d64: the squared distance summed in double in dimension order, a multiply then an add (no fused multiply-add)
+__device__ __forceinline__ double d64(const float *x, const float *y, int d) {
+    double s = 0;
+    for (int t = 0; t < d; t++) {
+        const double u = __dsub_rn((double)x[t], (double)y[t]);
+        s = __dadd_rn(s, __dmul_rn(u, u));
+    }
+    return s;
+}
+
+__device__ __forceinline__ float fup(double x) {  // en_up
+    const float f = __double2float_rn(x);
+    return (double)f < x ? nextafterf(f, INFINITY) : f;
+}
+
+__device__ __forceinline__ float fdown(double x) {  // en_down
+    const float f = __double2float_rn(x);
+    return (double)f > x ? nextafterf(f, -INFINITY) : f;
+}
+
+// en_tighten's last resort: the k nearest of the m candidates by (double distance, row) to the front, their bounds
+// the distance rounded outwards; returns the k-th's upper bound. dd, id: 2 cap of scratch.
+__device__ float nearest_k(float *U, float *L, int32_t *P, double *dd, int32_t *id, int m, int k, int cap,
+                           const float *Xs, const int32_t *qid, const float *x, int d) {
+    const int lane = threadIdx.x & 31;
+    for (int e = lane; e < m; e += 32) {
+        dd[e] = d64(x, Xs + (int64_t)P[e] * d, d);
+        id[e] = qid[P[e]];
+    }
+    __syncwarp();
+    for (int e = lane; e < m; e += 32) {
+        const double v = dd[e];
+        const int32_t w = id[e];
+        int r = 0;
+        for (int f = 0; f < m; f++) {
+            const double vf = dd[f];
+            r += vf < v || (vf == v && id[f] < w);
+        }
+        if (r < k) {
+            dd[cap + r] = v;
+            id[cap + r] = P[e];
+        }
+    }
+    __syncwarp();
+    for (int r = lane; r < k; r += 32) {
+        const double v = dd[cap + r];
+        U[r] = fup(v);
+        L[r] = fdown(v);
+        P[r] = id[cap + r];
+    }
+    __syncwarp();
+    return fup(dd[cap + k - 1]);
+}
+
+// The search of the groups g0 .. g1 (see the top). Per block (blockIdx a slot) TQ rows' buffers of cap candidates
+// (bu, bl: upper and lower bounds, bp: sorted position) and 2 cap of scratch (bd, bi). Out: per row (from pbase) its
+// k nearest's rows (oid) and distances (odist), nearest first. stat: [0] pairs computed, [1] pairs of a row's own
+// cells, [2] candidates kept, [3] tightenings, [4] last resorts.
+__global__ void __launch_bounds__(NT, 2)
+    k_search(const float *__restrict__ Xs, const float *__restrict__ QN, const int32_t *__restrict__ qid,
+             const int32_t *__restrict__ co, const int32_t *__restrict__ nbr, int d, int M, int k, int B, int cap,
+             float mcf, const int4 *__restrict__ grp, int g0, int g1, int64_t pbase, int W,
+             const uint32_t *__restrict__ sel, int *next, float *bu, float *bl, int32_t *bp, double *bd, int32_t *bi,
+             int32_t *oid, double *odist, unsigned long long *stat, int *fail) {
+    __shared__ __align__(16) float Qs[2][DK][TQ + 4];  // + 4: no bank conflicts when the chunks are stored
+    __shared__ __align__(16) float Cs[2][DK][TC + 4];
+    __shared__ float cnrm[TC], qn[TQ], tau[TQ];
+    __shared__ int32_t cpos[TC];
+    __shared__ int cnt[TQ], gsh;
+    __shared__ unsigned char qs[TQ];
+    extern __shared__ __align__(16) unsigned char dsh[];
+    uint32_t *um = (uint32_t *)dsh;                                 // W words: the union of the group's rows' cells
+    float *S = (float *)(um + W) + (size_t)(threadIdx.x >> 5) * cap;  // per warp: a buffer's upper bounds
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, tx = tid & 15, ty = tid >> 4;
+    const int64_t slot = (int64_t)blockIdx.x * TQ;
+    unsigned long long npairs = 0, nown = 0, nkept = 0, ntight = 0, nlast = 0;
+    for (;;) {
+        __syncthreads();  // the previous group is done with the shared state
+        if (!tid) gsh = atomicAdd(next, 1);
+        __syncthreads();
+        const int g = g0 + gsh;
+        if (g >= g1) break;
+        const int4 G = grp[g];
+        const int c = G.x, p0 = G.y, nq = G.z - G.y;
+        if (tid < TQ) {
+            qn[tid] = tid < nq ? QN[p0 + tid] : 0.f;
+            tau[tid] = FLT_MAX;
+            cnt[tid] = 0;
+        }
+        for (int w = tid; w < W; w += NT) um[w] = 0;
+        __syncthreads();
+        for (int e = tid; e < nq * W; e += NT) {
+            const int q = e / W, w = e - q * W;
+            const uint32_t v = sel[(p0 + q - pbase) * W + w];
+            if (v) atomicOr(um + w, v);
+        }
+        __syncthreads();
+        for (int w = 0; w < W; w++) {
+            for (uint32_t bits = um[w]; bits; bits &= bits - 1) {
+                const int j = w * 32 + __ffs(bits) - 1;
+                const int b = j ? nbr[(int64_t)c * M + j - 1] : c, b0 = co[b], b1 = co[b + 1];
+                if (tid < TQ) qs[tid] = tid < nq && (sel[(p0 + tid - pbase) * W + w] >> (j & 31) & 1u);
+                for (int s0 = b0; s0 < b1; s0 += TC) {
+                    const int nt = min(TC, b1 - s0);
+                    if (tid < TC) {
+                        cpos[tid] = tid < nt ? s0 + tid : -1;
+                        cnrm[tid] = tid < nt ? QN[s0 + tid] : 0.f;
+                    }
+                    float rq[2], rc[4], acc[4][8];
+                    auto load = [&](int t0) {
+                        for (int r = 0; r < 2; r++) {
+                            const int e = tid + NT * r, q = e / DK, t = t0 + e % DK;
+                            rq[r] = q < nq && t < d ? Xs[(int64_t)(p0 + q) * d + t] : 0.f;
+                        }
+                        for (int r = 0; r < 4; r++) {
+                            const int e = tid + NT * r, cc = e / DK, t = t0 + e % DK;
+                            rc[r] = cc < nt && t < d ? Xs[(int64_t)(s0 + cc) * d + t] : 0.f;
+                        }
+                    };
+                    auto store = [&](int buf) {
+                        for (int r = 0; r < 2; r++) {
+                            const int e = tid + NT * r;
+                            Qs[buf][e % DK][e / DK] = rq[r];
+                        }
+                        for (int r = 0; r < 4; r++) {
+                            const int e = tid + NT * r;
+                            Cs[buf][e % DK][e / DK] = rc[r];
+                        }
+                    };
+                    for (int i = 0; i < 4; i++)
+                        for (int jj = 0; jj < 8; jj++) acc[i][jj] = 0.f;
+                    load(0);
+                    store(0);
+                    __syncthreads();
+                    for (int t0 = 0, cur = 0; t0 < d; t0 += DK, cur ^= 1) {
+                        const bool more = t0 + DK < d;
+                        if (more) load(t0 + DK);
+#pragma unroll
+                        for (int kk = 0; kk < DK; kk++) {
+                            const float4 a = *(const float4 *)&Qs[cur][kk][ty * 4];
+                            const float4 c0 = *(const float4 *)&Cs[cur][kk][tx * 4];
+                            const float4 c1 = *(const float4 *)&Cs[cur][kk][64 + tx * 4];
+                            const float av[4] = {a.x, a.y, a.z, a.w};
+                            const float cv[8] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
+#pragma unroll
+                            for (int i = 0; i < 4; i++)
+#pragma unroll
+                                for (int jj = 0; jj < 8; jj++) acc[i][jj] = fmaf(av[i], cv[jj], acc[i][jj]);
+                        }
+                        if (more) store(cur ^ 1);
+                        __syncthreads();
+                    }
+                    if (!tid) npairs += (unsigned long long)nq * nt;
+                    if (tid < TQ && qs[tid]) nown += nt;
+#pragma unroll
+                    for (int i = 0; i < 4; i++) {
+                        const int q = ty * 4 + i;
+                        if (q >= nq || !qs[q]) continue;
+                        const float th = tau[q], nqq = qn[q];
+                        const int pq = p0 + q;
+#pragma unroll
+                        for (int jj = 0; jj < 8; jj++) {
+                            const int cc = jj < 4 ? tx * 4 + jj : 64 + tx * 4 + jj - 4, cp = cpos[cc];
+                            if (cp < 0 || cp == pq) continue;
+                            const float s = nqq + cnrm[cc], est = fmaf(-2.f, acc[i][jj], s), lo = fmaf(-mcf, s, est);
+                            if (lo <= th) {
+                                const int e = atomicAdd(&cnt[q], 1);
+                                const int64_t o = (slot + q) * cap + e;
+                                bu[o] = fmaf(mcf, s, est);
+                                bl[o] = lo;
+                                bp[o] = cp;
+                                nkept++;
+                            }
+                        }
+                    }
+                    __syncthreads();
+                    for (int q = warp; q < nq; q += NW) {
+                        int m = cnt[q];
+                        if (!(m > B || (tau[q] == FLT_MAX && m >= k))) continue;
+                        const int64_t o = (slot + q) * cap;
+                        float *U = bu + o, *L = bl + o;
+                        int32_t *P = bp + o;
+                        for (int e = lane; e < m; e += 32) S[e] = U[e];
+                        __syncwarp();
+                        float t = kth(S, m, k - 1);
+                        m = compact(U, L, P, m, t);
+                        if (m > B - 32) {
+                            t = nearest_k(U, L, P, bd + 2 * o, bi + 2 * o, m, k, cap, Xs, qid,
+                                          Xs + (int64_t)(p0 + q) * d, d);
+                            m = k;
+                            nlast++;
+                        }
+                        ntight++;
+                        if (!lane) {
+                            cnt[q] = m;
+                            tau[q] = t;
+                        }
+                        __syncwarp();
+                    }
+                    __syncthreads();
+                }
+            }
+        }
+        for (int q = warp; q < nq; q += NW) {  // the k nearest of each row by the double distance
+            int m = cnt[q];
+            if (m < k) {
+                if (!lane) atomicExch(fail, 1);
+                continue;
+            }
+            const int64_t o = (slot + q) * cap, row = p0 + q - pbase;
+            float *U = bu + o, *L = bl + o;
+            int32_t *P = bp + o, *id = bi + 2 * o;
+            double *dd = bd + 2 * o;
+            for (int e = lane; e < m; e += 32) S[e] = U[e];
+            __syncwarp();
+            m = compact(U, L, P, m, kth(S, m, k - 1));
+            const float *x = Xs + (int64_t)(p0 + q) * d;
+            for (int e = lane; e < m; e += 32) {
+                dd[e] = d64(x, Xs + (int64_t)P[e] * d, d);
+                id[e] = qid[P[e]];
+            }
+            __syncwarp();
+            for (int e = lane; e < m; e += 32) {
+                const double v = dd[e];
+                const int32_t w = id[e];
+                int r = 0;
+                for (int f = 0; f < m; f++) {
+                    const double vf = dd[f];
+                    r += vf < v || (vf == v && id[f] < w);
+                }
+                if (r < k) {
+                    oid[row * k + r] = w;
+                    odist[row * k + r] = __dsqrt_rn(v);
+                }
+            }
+            __syncwarp();
+        }
+    }
+    if (npairs) atomicAdd(stat, npairs);
+    if (nown) atomicAdd(stat + 1, nown);
+    if (nkept) atomicAdd(stat + 2, nkept);
+    if (ntight) atomicAdd(stat + 3, ntight);
+    if (nlast) atomicAdd(stat + 4, nlast);
+}
+
+int64_t ns_since(std::chrono::steady_clock::time_point t) {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t).count();
+}
+
+// stats (ENG_NSTATS): [0] ns upload and sort, [1] ns cells (k_cells), [2] ns search (k_search), [3] ns results to
+// the host, [4] rows of the rows' own cells (summed), [5] pairs computed, [6] pairs of a row's own cells, [7]
+// candidates kept, [8] tightenings, [9] last resorts, [10] groups, [11] blocks
+void search(const float *X, int64_t n, int d, int k, const int32_t *qid, const int32_t *co, int C, const float *cen,
+            const int32_t *nbr, int M, int64_t R, int threads, int64_t *idx64, double *dist64, int32_t *idx32,
+            float *dist32, int64_t *st) {
+    auto t0 = std::chrono::steady_clock::now();
+    int dev = 0;
+    CK(cudaGetDevice(&dev));
+    cudaDeviceProp pr;
+    CK(cudaGetDeviceProperties(&pr, dev));
+    const int nc = M + 1, W = (nc + 31) / 32, B = ((2 * (k + 1) + 64) + 15) / 16 * 16, cap = B + TC;
+    const double mc = (4.0 * d + 8.0) * std::ldexp(1.0, -24);
+    // k_cells: a warp's keys and the cells in shared memory
+    const size_t cell_sh = 8 * (size_t)nc;
+    const int nw1 = (int)std::min<size_t>(8, (48 * 1024 - cell_sh) / cell_sh);
+    if (cell_sh * 2 > 48 * 1024) throw std::runtime_error("eca-neighbors CUDA: more neighbour cells than the GPU search takes (3,071)");
+    const size_t search_sh = 4 * (size_t)W + 4 * (size_t)NW * cap;
+    if (search_sh > 32 * 1024) throw std::runtime_error("eca-neighbors CUDA: k too large for the GPU search");
+
+    // the groups: each cell's rows in parts of at most TQ, of even size
+    std::vector<int4> grp;
+    for (int c = 0; c < C; c++) {
+        const int a = co[c], m = co[c + 1] - a, parts = (m + TQ - 1) / TQ;
+        for (int j = 0; j < parts; j++)
+            grp.push_back(make_int4(c, a + (int)((int64_t)m * j / parts), a + (int)((int64_t)m * (j + 1) / parts), 0));
+    }
+    const int G = (int)grp.size();
+
+    Dev<float> Xs((size_t)n * d), QN(n), cend((size_t)C * d), CN(C);
+    Dev<int32_t> qidd(n), cod(C + 1), nbrd((size_t)C * M);
+    Dev<int4> grpd(G);
+    up(qidd.p, qid, n);
+    up(cod.p, co, C + 1);
+    up(cend.p, cen, (size_t)C * d);
+    up(nbrd.p, nbr, (size_t)C * M);
+    up(grpd.p, grp.data(), G);
+    const int nb = pr.multiProcessorCount * 8;
+    {  // X in its sorted order, in chunks of up to 64 MB
+        Dev<int32_t> pos(n);
+        k_inverse<<<nb, 256>>>(qidd.p, n, pos.p);
+        const int64_t ch = std::max<int64_t>(1, (64 << 20) / (4 * (int64_t)d));
+        Dev<float> stage((size_t)std::min<int64_t>(ch, n) * d);
+        for (int64_t i0 = 0; i0 < n; i0 += ch) {
+            const int64_t m = std::min(ch, n - i0);
+            up(stage.p, X + i0 * d, (size_t)m * d);
+            k_scatter<<<nb, 256>>>(stage.p, i0, m, d, pos.p, Xs.p);
+        }
+        CK(cudaGetLastError());
+        CK(cudaDeviceSynchronize());
+    }
+    k_norms<<<nb, 256>>>(Xs.p, n, d, QN.p);
+    k_norms<<<nb, 256>>>(cend.p, C, d, CN.p);
+    CK(cudaGetLastError());
+    CK(cudaDeviceSynchronize());
+    st[0] += ns_since(t0);
+
+    int bps = 0;
+    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bps, k_search, NT, search_sh));
+    const int slots = std::max(1, std::min(G, bps * pr.multiProcessorCount));
+    Dev<float> bu((size_t)slots * TQ * cap), bl((size_t)slots * TQ * cap);
+    Dev<int32_t> bp((size_t)slots * TQ * cap), bi((size_t)slots * TQ * 2 * cap);
+    Dev<double> bd((size_t)slots * TQ * 2 * cap);
+    // rows per batch: their cells and results in about 1 GB
+    const int64_t brows = std::max<int64_t>(TQ, (int64_t)(1 << 30) / (4 * W + 12 * (int64_t)k));
+    Dev<uint32_t> seld((size_t)std::min(brows, n) * W);
+    Dev<int32_t> oid((size_t)std::min(brows, n) * k);
+    Dev<double> od((size_t)std::min(brows, n) * k);
+    Pinned<int32_t> hid((size_t)std::min(brows, n) * k);
+    Pinned<double> hd((size_t)std::min(brows, n) * k);
+    Dev<unsigned long long> stat(8);
+    Dev<int> next(1), fail(1);
+    CK(cudaMemset(stat.p, 0, 8 * sizeof(unsigned long long)));
+    CK(cudaMemset(fail.p, 0, sizeof(int)));
+    for (int g0 = 0; g0 < G;) {
+        int g1 = g0 + 1;
+        while (g1 < G && grp[g1].z - grp[g0].y <= brows) g1++;
+        const int64_t pbase = grp[g0].y, rows = grp[g1 - 1].z - pbase;
+        auto t1 = std::chrono::steady_clock::now();
+        k_cells<<<std::min(g1 - g0, pr.multiProcessorCount * 16), 32 * nw1, (size_t)nw1 * cell_sh + cell_sh>>>(
+            Xs.p, QN.p, cend.p, CN.p, cod.p, nbrd.p, d, M, R, mc, grpd.p, g0, g1, pbase, W, seld.p, stat.p + 7);
+        CK(cudaGetLastError());
+        CK(cudaDeviceSynchronize());
+        st[1] += ns_since(t1);
+        t1 = std::chrono::steady_clock::now();
+        CK(cudaMemset(next.p, 0, sizeof(int)));
+        k_search<<<std::min(slots, g1 - g0), NT, search_sh>>>(
+            Xs.p, QN.p, qidd.p, cod.p, nbrd.p, d, M, k, B, cap, (float)mc, grpd.p, g0, g1, pbase, W, seld.p, next.p,
+            bu.p, bl.p, bp.p, bd.p, bi.p, oid.p, od.p, stat.p, fail.p);
+        CK(cudaGetLastError());
+        CK(cudaDeviceSynchronize());
+        st[2] += ns_since(t1);
+        t1 = std::chrono::steady_clock::now();
+        CK(cudaMemcpy(hid.p, oid.p, (size_t)rows * k * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(hd.p, od.p, (size_t)rows * k * sizeof(double), cudaMemcpyDeviceToHost));
+#pragma omp parallel for schedule(static) num_threads(threads)
+        for (int64_t r = 0; r < rows; r++) {
+            const int64_t o = (int64_t)qid[pbase + r] * k;
+            const int32_t *si = hid.p + r * k;
+            const double *sd = hd.p + r * k;
+            if (idx64)
+                for (int e = 0; e < k; e++) {
+                    idx64[o + e] = si[e];
+                    dist64[o + e] = sd[e];
+                }
+            else
+                for (int e = 0; e < k; e++) {
+                    idx32[o + e] = si[e];
+                    dist32[o + e] = (float)sd[e];
+                }
+        }
+        st[3] += ns_since(t1);
+        g0 = g1;
+    }
+    int f = 0;
+    unsigned long long s[8];
+    CK(cudaMemcpy(&f, fail.p, sizeof(int), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(s, stat.p, sizeof(s), cudaMemcpyDeviceToHost));
+    if (f) throw std::runtime_error("eca-neighbors CUDA: a row had fewer than k candidates");
+    st[4] += (int64_t)s[7];
+    for (int i = 0; i < 5; i++) st[5 + i] += (int64_t)s[i];
+    st[10] += G;
+    st[11] += slots;
+}
+
+}  // namespace
+
+extern "C" int eng_device_count(void) {
+    int n = 0;
+    if (cudaGetDeviceCount(&n) != cudaSuccess) {
+        cudaGetLastError();
+        return 0;
+    }
+    return n;
+}
+
+// The search on the current device; see search() above. Returns 0, or -1 with the reason in err.
+extern "C" int eng_search(const float *X, int64_t n, int d, int k, const int32_t *qid, const int32_t *co, int C,
+                          const float *cen, const int32_t *nbr, int M, int64_t R, int threads, int64_t *idx64,
+                          double *dist64, int32_t *idx32, float *dist32, int64_t *stats, char *err, int errlen) {
+    try {
+        search(X, n, d, k, qid, co, C, cen, nbr, M, R, threads, idx64, dist64, idx32, dist32, stats);
+        return 0;
+    } catch (const std::exception &e) {
+        snprintf(err, errlen, "%s", e.what());
+        return -1;
+    }
+}

@@ -57,7 +57,7 @@ def _threads(num_threads):
     return max(1, len(os.sched_getaffinity(0)) if num_threads is None else int(num_threads))
 
 
-def knn(X, k, num_threads=None, cell=CELL, approx=False, recall=0.95, compact=False):
+def knn(X, k, num_threads=None, cell=CELL, approx=False, recall=0.95, compact=False, device="cpu"):
     """Each row's k nearest other rows of X by Euclidean distance.
 
     X: rows x dimensions (1 to 1024), searched as float32. k: 1 <= k < rows. num_threads: default the CPUs of the
@@ -71,10 +71,32 @@ def knn(X, k, num_threads=None, cell=CELL, approx=False, recall=0.95, compact=Fa
     4,000 sampled rows so that on average a fraction `recall` of their true k nearest is found (the calibration is
     exact for the sample). Distances are exact and nearest first, ties
     by index; the result is still the same for any num_threads (not for any cell). The exact search when no budget
-    reaches `recall` or the input is small."""
+    reaches `recall` or the input is small.
+    device: "cuda" runs the approximate search's search on the current CUDA device (the index and the calibration
+    stay on the CPU): the same result as on the CPU, bit for bit. Needs approx=True and a build with CUDA."""
     X = _checked(X, k)
+    if device == "cuda":
+        return _gpu_knn(X, int(k), _threads(num_threads), int(cell), bool(approx), _recall(recall), bool(compact))
+    if device != "cpu":
+        raise ValueError(f"device must be 'cpu' or 'cuda', not {device!r}")
     idx, dist, _ = _lib().knn(X, int(k), _threads(num_threads), int(cell), bool(compact), bool(approx), _recall(recall))
     return idx, dist
+
+
+def _gpu_knn(X, k, threads, cell, approx, recall, compact):
+    """knn(device="cuda"): the CPU's plan (index, cells, row budget), then the search on the current CUDA device."""
+    if not approx:
+        raise ValueError("device='cuda' runs the approximate search only: pass approx=True")
+    try:
+        from . import _gpu
+    except ImportError as e:
+        raise RuntimeError("this eca-neighbors was built without CUDA") from e
+    if _gpu.device_count() < 1:
+        raise RuntimeError("eca-neighbors: no CUDA device")
+    qid, co, cen, nbr, R, _ = _lib().plan(X, k, threads, cell, recall)
+    if R == 0:  # a small input: the exact search, as on the CPU
+        return _lib().knn(X, k, threads, cell, compact, True, recall)[:2]
+    return _gpu.search(X, k, qid, co, cen, nbr, R, threads, compact)[:2]
 
 
 def knn_counts(X, k, marked, num_threads=None, cell=CELL, approx=False, recall=0.95):

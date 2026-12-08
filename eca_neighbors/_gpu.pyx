@@ -1,0 +1,66 @@
+# distutils: language = c++
+"""GPU part of eca-neighbors: the approximate search on an NVIDIA GPU (_gpu.cu), after the CPU's plan (_core.plan).
+Built only with ECA_NEIGHBORS_CUDA (setup.py); arguments are checked by knn() in __init__.py."""
+import numpy as np
+
+cimport numpy as cnp
+
+cnp.import_array()
+from libc.stdint cimport int32_t, int64_t
+
+
+cdef extern from *:
+    """
+    #include <stdint.h>
+    extern "C" int eng_device_count(void);
+    extern "C" int eng_search(const float *X, int64_t n, int d, int k, const int32_t *qid, const int32_t *co, int C,
+                              const float *cen, const int32_t *nbr, int M, int64_t R, int threads, int64_t *idx64,
+                              double *dist64, int32_t *idx32, float *dist32, int64_t *stats, char *err, int errlen);
+    """
+    int eng_device_count() nogil
+    int eng_search(const float *X, int64_t n, int d, int k, const int32_t *qid, const int32_t *co, int C,
+                   const float *cen, const int32_t *nbr, int M, int64_t R, int threads, int64_t *idx64,
+                   double *dist64, int32_t *idx32, float *dist32, int64_t *stats, char *err, int errlen) nogil
+
+NSTATS = 12
+
+
+def device_count():
+    """The number of CUDA devices this process sees (0 without a driver)."""
+    return eng_device_count()
+
+
+def search(const float[:, ::1] X, int k, const int32_t[::1] qid, const int32_t[::1] co, const float[:, ::1] cen,
+           const int32_t[:, ::1] nbr, int64_t R, int threads, bint compact=False):
+    """(indices, distances, stats int64[NSTATS]) of the approximate search on the current device; see eng_search."""
+    cdef int64_t n = X.shape[0]
+    cdef int d = X.shape[1], C = cen.shape[0], M = nbr.shape[1], ret
+    cdef char err[512]
+    idx = np.empty((n, k), dtype=np.int32 if compact else np.int64)
+    dist = np.empty((n, k), dtype=np.float32 if compact else np.float64)
+    stats = np.zeros(NSTATS, dtype=np.int64)
+    cdef int64_t[:, ::1] i64
+    cdef double[:, ::1] d64
+    cdef int32_t[:, ::1] i32
+    cdef float[:, ::1] d32
+    cdef int64_t[::1] s = stats
+    cdef int64_t *pi64 = NULL
+    cdef double *pd64 = NULL
+    cdef int32_t *pi32 = NULL
+    cdef float *pd32 = NULL
+    if compact:
+        i32 = idx
+        d32 = dist
+        pi32 = &i32[0, 0]
+        pd32 = &d32[0, 0]
+    else:
+        i64 = idx
+        d64 = dist
+        pi64 = &i64[0, 0]
+        pd64 = &d64[0, 0]
+    with nogil:
+        ret = eng_search(&X[0, 0], n, d, k, &qid[0], &co[0], C, &cen[0, 0], &nbr[0, 0], M, R, threads, pi64, pd64,
+                         pi32, pd32, &s[0], err, 512)
+    if ret:
+        raise RuntimeError(err.decode(errors="replace"))
+    return idx, dist, stats

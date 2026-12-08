@@ -264,3 +264,50 @@ def test_omp_proc_bind_keeps_the_cpu_set():
     )
     env = dict(os.environ, OMP_PROC_BIND="close", PYTHONPATH=os.pathsep.join(sys.path))
     subprocess.run([sys.executable, "-c", code], env=env, check=True)
+
+
+def _gpu_ok():
+    try:
+        from eca_neighbors import _gpu
+    except ImportError:
+        return False
+    return _gpu.device_count() > 0
+
+
+def test_device_checked():
+    X = blobs(500, 5)
+    with pytest.raises(ValueError):
+        knn(X, 5, device="tpu")
+    with pytest.raises(ValueError):
+        knn(X, 5, device="cuda")  # the exact search runs on the CPU only
+
+
+@pytest.mark.skipif(not _gpu_ok(), reason="built without CUDA, or no CUDA device")
+def test_gpu_same_as_cpu():
+    """device="cuda": the approximate search's result of the CPU, bit for bit: blobs with duplicates and ties, several
+    cell sizes and targets, both output types; 2,000 copies of one row (the candidate buffer's last resort); an input
+    too small for the approximate search (the exact search, on the CPU)."""
+    from eca_neighbors import _core, _gpu
+
+    X = blobs(20000, 10, seed=5, dup=300)
+    for k, cell, recall, compact in [(12, 64, 0.9, False), (12, 512, 0.95, True), (30, 128, 0.99, False), (1, 64, 0.9, True)]:
+        want = knn(X, k, num_threads=3, cell=cell, approx=True, recall=recall, compact=compact)
+        got = knn(X, k, num_threads=3, cell=cell, approx=True, recall=recall, compact=compact, device="cuda")
+        assert got[0].dtype == want[0].dtype and got[1].dtype == want[1].dtype
+        assert np.array_equal(got[0], want[0]) and np.array_equal(got[1], want[1]), (k, cell, recall)
+    qid, co, cen, nbr, R, st = _core.plan(X, 12, 2, 64, 0.9)
+    assert R == _core.knn(X, 12, 2, 64, False, True, 0.9)[2][9] and nbr.shape == (len(cen), st[12])
+    assert np.array_equal(np.sort(qid), np.arange(len(X))) and co[0] == 0 and co[-1] == len(X)
+    for R in (50, 700, 5000):  # budgets set by hand
+        want = _core.knn(X, 12, 2, 64, False, True, 0.9, R)
+        qid, co, cen, nbr, R2, _ = _core.plan(X, 12, 2, 64, 0.9, R)
+        got = _gpu.search(X, 12, qid, co, cen, nbr, R2, 2)
+        assert np.array_equal(got[0], want[0]) and np.array_equal(got[1], want[1]), R
+    Y = blobs(4000, 8, seed=11)
+    Y[::2] = Y[0]
+    for k in (10, 100):
+        want = knn(Y, k, cell=64, approx=True, recall=0.95)
+        got = knn(Y, k, cell=64, approx=True, recall=0.95, device="cuda")
+        assert np.array_equal(got[0], want[0]) and np.array_equal(got[1], want[1]), k
+    small = blobs(300, 5)
+    assert np.array_equal(knn(small, 5, approx=True, device="cuda")[0], knn(small, 5)[0])
