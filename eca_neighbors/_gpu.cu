@@ -196,26 +196,23 @@ __global__ void k_cells(const float *__restrict__ Xs, const float *__restrict__ 
     if (!lane && rows) atomicAdd(stat, (unsigned long long)rows);
 }
 
-// the r-th smallest (0-based) of S[0..m) (r < m), ranked by (value, place); the same in every lane of the warp
-__device__ float kth(const float *S, int m, int r) {
+__device__ __forceinline__ uint32_t okey(float f) {  // a float's bits as an unsigned key in the same order
+    const uint32_t u = __float_as_uint(f);
+    return u & 0x80000000u ? ~u : u | 0x80000000u;
+}
+
+// the r-th smallest (0-based) of the m keys S (r < m), as the float; the same in every lane of the warp. Bit by bit:
+// the smallest key with more than r keys up to it.
+__device__ float kth(const uint32_t *S, int m, int r) {
     const int lane = threadIdx.x & 31;
-    float v = 0.f;
-    bool hit = false;
-    for (int e0 = 0; e0 < m; e0 += 32) {
-        const int e = e0 + lane;
-        const float u = e < m ? S[e] : 0.f;
-        int rk = 0;
-        for (int f = 0; f < m; f++) {
-            const float w = S[f];
-            rk += w < u || (w == u && f < e);
-        }
-        if (e < m && rk == r) {
-            v = u;
-            hit = true;
-        }
+    uint32_t K = 0;
+    for (int bit = 31; bit >= 0; bit--) {
+        const uint32_t T = K | ((1u << bit) - 1);
+        int h = 0;
+        for (int e = lane; e < m; e += 32) h += S[e] <= T;
+        if (wsum(h) <= r) K |= 1u << bit;
     }
-    const unsigned b = __ballot_sync(FULL, hit);
-    return __shfl_sync(FULL, v, __ffs(b) - 1);
+    return __uint_as_float(K & 0x80000000u ? K ^ 0x80000000u : ~K);
 }
 
 // the candidates with lower bound <= t moved to the front, in order; returns their number
@@ -331,7 +328,7 @@ __global__ void __launch_bounds__(NT, 2)
     uint32_t *um = (uint32_t *)dsh;  // W words: the union of the group's rows' cells
     float *qn = (float *)(um + W), *tau = qn + QG;
     int *cnt = (int *)(tau + QG), *ql = cnt + QG;                   // ql: the rows that chose the cell
-    float *S = (float *)(ql + QG) + (size_t)(threadIdx.x >> 5) * cap;  // per warp: a buffer's upper bounds
+    uint32_t *S = (uint32_t *)(ql + QG) + (size_t)(threadIdx.x >> 5) * cap;  // per warp: a buffer's upper bounds (okey)
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, tx = tid & 15, ty = tid >> 4;
     const int64_t slot = (int64_t)blockIdx.x * QG, wslot = ((int64_t)blockIdx.x * NW + warp) * 2 * cap;
     double *dd = bd + wslot;
@@ -568,7 +565,7 @@ __global__ void __launch_bounds__(NT, 2)
                             const int64_t o = (slot + q) * cap;
                             float *U = bu + o, *L = bl + o;
                             int32_t *P = bp + o;
-                            for (int e = lane; e < m; e += 32) S[e] = U[e];
+                            for (int e = lane; e < m; e += 32) S[e] = okey(U[e]);
                             __syncwarp();
                             float t = kth(S, m, k - 1);
                             m = compact(U, L, P, m, t);
@@ -598,7 +595,7 @@ __global__ void __launch_bounds__(NT, 2)
             const int64_t o = (slot + q) * cap, row = p0 + q - pbase;
             float *U = bu + o, *L = bl + o;
             int32_t *P = bp + o;
-            for (int e = lane; e < m; e += 32) S[e] = U[e];
+            for (int e = lane; e < m; e += 32) S[e] = okey(U[e]);
             __syncwarp();
             m = compact(U, L, P, m, kth(S, m, k - 1));
             const float *x = Xs + (int64_t)(p0 + q) * d;
