@@ -331,13 +331,14 @@ def test_gpu_index_same_as_cpu():
 
 
 @pytest.mark.skipif(not _gpu_ok(), reason="built without CUDA, or no CUDA device")
-@pytest.mark.parametrize("tf32", ["1", "0"])
-def test_gpu_same_as_cpu(tf32, monkeypatch):
+@pytest.mark.parametrize("tf32,cells_sh", [("1", "0"), ("0", "1")])
+def test_gpu_same_as_cpu(tf32, cells_sh, monkeypatch):
     """device="cuda": the approximate search's result of the CPU, bit for bit: blobs with duplicates and ties, several
     cell sizes and targets, both output types; 2,000 copies of one row (the candidate buffer's last resort); an input
     too small for the approximate search (the exact search, on the CPU). With the tensor cores where there are and
-    without."""
+    without; the cells chosen in registers and (ENG_CELLS_SH, as past 543 neighbour cells) in shared memory."""
     monkeypatch.setenv("ECA_NEIGHBORS_CUDA_TF32", tf32)
+    monkeypatch.setenv("ENG_CELLS_SH", cells_sh)
     from eca_neighbors import _core, _gpu
 
     X = blobs(20000, 10, seed=5, dup=300)

@@ -129,6 +129,12 @@ struct Kept {
     }
 };
 
+struct Events {  // CUDA events, destroyed with the object
+    cudaEvent_t e[8] = {};
+    Events() { for (auto &x : e) CK(cudaEventCreate(&x)); }
+    ~Events() { for (auto x : e) if (x) cudaEventDestroy(x); }
+};
+
 template <class T>
 void up(T *dst, const T *src, size_t n) { CK(cudaMemcpy(dst, src, n * sizeof(T), cudaMemcpyHostToDevice)); }
 
@@ -183,6 +189,26 @@ __device__ __forceinline__ int wsum(int v) {  // one instruction on compute capa
 #endif
 }
 
+__device__ __forceinline__ uint32_t wmin(uint32_t v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return __reduce_min_sync(FULL, v);
+#else
+    for (int o = 16; o; o >>= 1) v = min(v, __shfl_xor_sync(FULL, v, o));
+    return v;
+#endif
+}
+
+__device__ __forceinline__ uint32_t wmax(uint32_t v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return __reduce_max_sync(FULL, v);
+#else
+    for (int o = 16; o; o >>= 1) v = max(v, __shfl_xor_sync(FULL, v, o));
+    return v;
+#endif
+}
+
+__device__ __forceinline__ float lfinish(float a, float nq, float cb, double mc);
+
 // A lower bound of |q - y| (y a centre, cb its squared norm, nq q's), en_bounds' operations: the dot product a chain
 // of fused multiply-adds in dimension order (by float4 loads: rows padded to dp, 16-byte aligned), then (|y|^2 + |q|^2)
 // - 2 a in one rounding, then in double the error bound off, the square root, rounded down to a float.
@@ -196,6 +222,10 @@ __device__ __forceinline__ float lbound(const float *q, float nq, const float *y
         a = __fmaf_rn(x4.w, y4.w, a);
     }
     for (int t = d & ~3; t < d; t++) a = __fmaf_rn(q[t], y[t], a);
+    return lfinish(a, nq, cb, mc);
+}
+
+__device__ __forceinline__ float lfinish(float a, float nq, float cb, double mc) {  // lbound from the dot product a
     const float w = __fmaf_rn(-2.f, a, __fadd_rn(cb, nq));
     const double lo = __dsub_rn((double)w, __dmul_rn(mc, __dadd_rn((double)nq, (double)cb)));
     const double s = __dsqrt_rn(fmax(lo, 0.0));
@@ -271,27 +301,108 @@ __global__ void k_cells(const float *__restrict__ Xs, const float *__restrict__ 
     if (!lane && rows) atomicAdd(stat, (unsigned long long)rows);
 }
 
+// k_cells for up to 32 NI cells: lane's cells j = lane + 32 i held in registers, their dot products side by side (each
+// still a chain in dimension order), F searched from the highest bit where the smallest and largest bound differ (the
+// same F: the smallest bound whose cells up to it hold R rows). The same choice as k_cells.
+template <int NI>
+__global__ void k_cells_r(const float *__restrict__ Xs, const float *__restrict__ QN, const float *__restrict__ cen,
+                          const float *__restrict__ CN, const int32_t *__restrict__ co, const int32_t *__restrict__ nbr,
+                          int d, int dp, int M, int64_t R, double mc, const int4 *__restrict__ grp, int g0, int g1,
+                          int64_t pbase, int W, uint32_t *__restrict__ sel, unsigned long long *__restrict__ stat) {
+    const int nc = M + 1, lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    long long rows = 0;
+    for (int g = g0 + blockIdx.x; g < g1; g += gridDim.x) {
+        const int4 G = grp[g];
+        int cid[NI], cnt[NI], tot = 0;  // past nc: cell 0, no rows
+#pragma unroll
+        for (int i = 0; i < NI; i++) {
+            const int j = lane + 32 * i;
+            cid[i] = j >= nc ? 0 : j ? nbr[(int64_t)G.x * M + j - 1] : G.x;
+            cnt[i] = j < nc ? co[cid[i] + 1] - co[cid[i]] : 0;
+            tot += cnt[i];
+        }
+        tot = wsum(tot);
+        for (int p = G.y + warp; p < G.z; p += nw) {
+            const float *q = Xs + (int64_t)p * dp;
+            const float nq = QN[p];
+            float a[NI];
+#pragma unroll
+            for (int i = 0; i < NI; i++) a[i] = 0.f;
+            for (int t = 0; t < d >> 2; t++) {
+                const float4 x4 = ((const float4 *)q)[t];
+#pragma unroll
+                for (int i = 0; i < NI; i++) {
+                    const float4 y4 = ((const float4 *)(cen + (int64_t)cid[i] * dp))[t];
+                    a[i] = __fmaf_rn(x4.x, y4.x, a[i]);
+                    a[i] = __fmaf_rn(x4.y, y4.y, a[i]);
+                    a[i] = __fmaf_rn(x4.z, y4.z, a[i]);
+                    a[i] = __fmaf_rn(x4.w, y4.w, a[i]);
+                }
+            }
+            for (int t = d & ~3; t < d; t++)
+#pragma unroll
+                for (int i = 0; i < NI; i++) a[i] = __fmaf_rn(q[t], cen[(int64_t)cid[i] * dp + t], a[i]);
+            uint32_t f[NI], lo = 0xffffffffu, hi = 0;  // past nc: all ones, above every F (F < 2^31)
+#pragma unroll
+            for (int i = 0; i < NI; i++) {
+                f[i] = 0xffffffffu;
+                if (lane + 32 * i < nc) {
+                    f[i] = __float_as_uint(lfinish(a[i], nq, CN[cid[i]], mc));
+                    lo = min(lo, f[i]);
+                    hi = max(hi, f[i]);
+                }
+            }
+            uint32_t F = 0x7fffffffu, I = 0xffffffffu;  // all cells when they hold fewer than R rows
+            if (tot >= R) {
+                lo = wmin(lo);
+                hi = wmax(hi);
+                F = lo;
+                if (lo != hi) {
+                    const int top = 31 - __clz(lo ^ hi);  // < 31: the bounds are >= 0
+                    F = lo & ~((2u << top) - 1);
+                    for (int bit = top; bit >= 0; bit--) {
+                        const uint32_t T = F | ((1u << bit) - 1);
+                        int h = 0;
+#pragma unroll
+                        for (int i = 0; i < NI; i++) h += f[i] <= T ? cnt[i] : 0;
+                        if (wsum(h) < R) F |= 1u << bit;
+                    }
+                }
+                int below = 0, at = 0;
+#pragma unroll
+                for (int i = 0; i < NI; i++) {
+                    below += f[i] < F ? cnt[i] : 0;
+                    at += f[i] == F;
+                }
+                below = wsum(below);
+                if (wsum(at) > 1) {
+                    I = 0;
+                    for (int bit = 30; bit >= 0; bit--) {
+                        const uint32_t T = I | ((1u << bit) - 1);
+                        int h = 0;
+#pragma unroll
+                        for (int i = 0; i < NI; i++) h += f[i] == F && (uint32_t)cid[i] <= T ? cnt[i] : 0;
+                        if (below + wsum(h) < R) I |= 1u << bit;
+                    }
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < NI; i++) {
+                if (32 * i >= nc) break;
+                const bool tk = f[i] < F || (f[i] == F && (uint32_t)cid[i] <= I);
+                if (tk) rows += cnt[i];
+                const unsigned m = __ballot_sync(FULL, tk);
+                if (!lane) sel[(p - pbase) * W + i] = m;
+            }
+        }
+    }
+    rows = wsum(rows);
+    if (!lane && rows) atomicAdd(stat, (unsigned long long)rows);
+}
+
 __device__ __forceinline__ uint32_t okey(float f) {  // a float's bits as an unsigned key in the same order
     const uint32_t u = __float_as_uint(f);
     return u & 0x80000000u ? ~u : u | 0x80000000u;
-}
-
-__device__ __forceinline__ uint32_t wmin(uint32_t v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    return __reduce_min_sync(FULL, v);
-#else
-    for (int o = 16; o; o >>= 1) v = min(v, __shfl_xor_sync(FULL, v, o));
-    return v;
-#endif
-}
-
-__device__ __forceinline__ uint32_t wmax(uint32_t v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    return __reduce_max_sync(FULL, v);
-#else
-    for (int o = 16; o; o >>= 1) v = max(v, __shfl_xor_sync(FULL, v, o));
-    return v;
-#endif
 }
 
 constexpr int KR = 12;        // keys per lane kept in registers by kth (m up to 384)
@@ -1489,6 +1600,10 @@ void run(int dev, const std::vector<int4> &grp, int ga, int gb, const float *X, 
     if (cell_sh + 4 * (size_t)nc > 48 * 1024)
         throw std::runtime_error("eca-neighbors CUDA: more neighbour cells than the GPU search takes (4,095)");
     const int nw1 = (int)std::min<size_t>(8, (48 * 1024 - cell_sh) / (4 * (size_t)nc));
+    // up to 17 cells a lane in registers (M up to 543); k_cells' shared memory past that
+    auto cells_r = W <= 1 ? k_cells_r<1> : W <= 2 ? k_cells_r<2> : W <= 3 ? k_cells_r<3> : W <= 5 ? k_cells_r<5>
+                 : W <= 9 ? k_cells_r<9> : W <= 17 ? k_cells_r<17> : nullptr;
+    if (const char *e = std::getenv("ENG_CELLS_SH"); e && std::strcmp(e, "1") == 0) cells_r = nullptr;  // tests
     const size_t search_sh = 4 * (size_t)W + 16 * (size_t)QG;
 
     const int G = (int)grp.size();
@@ -1560,43 +1675,38 @@ void run(int dev, const std::vector<int4> &grp, int ga, int gb, const float *X, 
     Dev<float> bu((size_t)slots * QG * cap), bl((size_t)slots * QG * cap);
     Dev<int32_t> bp((size_t)slots * QG * cap), bi((size_t)slots * NW * 2 * cap);
     Dev<double> bd((size_t)slots * NW * 2 * cap);
-    // rows per batch: their cells and results in about 1 GB
-    const int64_t brows = std::max<int64_t>(QG, (int64_t)(1 << 30) / (4 * W + 12 * (int64_t)k));
+    // rows per batch: their cells and two batches' results in about 1 GB, at most an eighth of this device's rows:
+    // the host puts a batch's results in place while the device searches the next
+    const int64_t share = grp[gb - 1].z - grp[ga].y;
+    const int64_t brows =
+        std::max<int64_t>(QG, std::min<int64_t>((share + 7) / 8, (int64_t)(1 << 30) / (4 * W + 24 * (int64_t)k)));
+    const size_t ob = (size_t)std::min(brows, n) * k;  // a batch's results
     Dev<uint32_t> seld((size_t)std::min(brows, n) * W);
-    Dev<int32_t> oid((size_t)std::min(brows, n) * k);
-    Dev<double> od((size_t)std::min(brows, n) * k);
-    Pinned<int32_t> hid((size_t)std::min(brows, n) * k);
-    Pinned<double> hd((size_t)std::min(brows, n) * k);
+    Dev<int32_t> oid(2 * ob);
+    Dev<double> od(2 * ob);
+    Pinned<int32_t> hid(2 * ob);
+    Pinned<double> hd(2 * ob);
     Dev<unsigned long long> stat(8);
     Dev<int> next(1), fail(1);
     CK(cudaMemset(stat.p, 0, 8 * sizeof(unsigned long long)));
     CK(cudaMemset(fail.p, 0, sizeof(int)));
-    for (int g0 = ga; g0 < gb;) {
-        int g1 = g0 + 1;
-        while (g1 < gb && grp[g1].z - grp[g0].y <= brows) g1++;
-        const int64_t pbase = grp[g0].y, rows = grp[g1 - 1].z - pbase;
+    Events ev;  // batch h & 1: [4 h] before k_cells, [4 h + 1] before k_search, [4 h + 2] after it, [4 h + 3] copied
+    int64_t pb[2] = {0, 0}, nr[2] = {0, 0};
+    auto put = [&](int h) {  // batch h's results to their rows' places
+        float ms = 0;
+        CK(cudaEventSynchronize(ev.e[4 * h + 3]));
+        CK(cudaEventElapsedTime(&ms, ev.e[4 * h], ev.e[4 * h + 1]));
+        st[1] += (int64_t)(ms * 1e6);
+        CK(cudaEventElapsedTime(&ms, ev.e[4 * h + 1], ev.e[4 * h + 2]));
+        st[2] += (int64_t)(ms * 1e6);
         auto t1 = std::chrono::steady_clock::now();
-        k_cells<<<std::min(g1 - g0, pr.multiProcessorCount * 16), 32 * nw1, (size_t)nw1 * 4 * nc + cell_sh>>>(
-            Xs.p, QN.p, cend.p, CN.p, cod.p, nbrd.p, d, dp, M, R, mc, grpd.p, g0, g1, pbase, W, seld.p, stat.p + 7);
-        CK(cudaGetLastError());
-        CK(cudaDeviceSynchronize());
-        st[1] += ns_since(t1);
-        t1 = std::chrono::steady_clock::now();
-        CK(cudaMemset(next.p, 0, sizeof(int)));
-        kern<<<std::min(slots, g1 - g0), NT, ksh>>>(
-            Xs.p, QN.p, cend.p, Rt.p, RN2.p, qidd.p, cod.p, nbrd.p, d, dp, M, k, B, cap, (float)(tf ? mt : mc), grpd.p, g0, g1, pbase,
-            W, seld.p, next.p, bu.p, bl.p, bp.p, bd.p, bi.p, oid.p, od.p, stat.p, fail.p);
-        CK(cudaGetLastError());
-        CK(cudaDeviceSynchronize());
-        st[2] += ns_since(t1);
-        t1 = std::chrono::steady_clock::now();
-        CK(cudaMemcpy(hid.p, oid.p, (size_t)rows * k * sizeof(int32_t), cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(hd.p, od.p, (size_t)rows * k * sizeof(double), cudaMemcpyDeviceToHost));
+        const int32_t *hi = hid.p + h * ob;
+        const double *hdd = hd.p + h * ob;
 #pragma omp parallel for schedule(static) num_threads(threads)
-        for (int64_t r = 0; r < rows; r++) {
-            const int64_t o = (int64_t)qid[pbase + r] * k;
-            const int32_t *si = hid.p + r * k;
-            const double *sd = hd.p + r * k;
+        for (int64_t r = 0; r < nr[h]; r++) {
+            const int64_t o = (int64_t)qid[pb[h] + r] * k;
+            const int32_t *si = hi + r * k;
+            const double *sd = hdd + r * k;
             if (idx64)
                 for (int e = 0; e < k; e++) {
                     idx64[o + e] = si[e];
@@ -1609,8 +1719,37 @@ void run(int dev, const std::vector<int4> &grp, int ga, int gb, const float *X, 
                 }
         }
         st[3] += ns_since(t1);
+    };
+    int nbat = 0;
+    for (int g0 = ga; g0 < gb; nbat++) {
+        int g1 = g0 + 1;
+        while (g1 < gb && grp[g1].z - grp[g0].y <= brows) g1++;
+        const int h = nbat & 1;
+        pb[h] = grp[g0].y;
+        nr[h] = grp[g1 - 1].z - pb[h];
+        CK(cudaEventRecord(ev.e[4 * h]));
+        if (cells_r)
+            cells_r<<<std::min(g1 - g0, pr.multiProcessorCount * 16), 256>>>(
+                Xs.p, QN.p, cend.p, CN.p, cod.p, nbrd.p, d, dp, M, R, mc, grpd.p, g0, g1, pb[h], W, seld.p, stat.p + 7);
+        else
+            k_cells<<<std::min(g1 - g0, pr.multiProcessorCount * 16), 32 * nw1, (size_t)nw1 * 4 * nc + cell_sh>>>(
+                Xs.p, QN.p, cend.p, CN.p, cod.p, nbrd.p, d, dp, M, R, mc, grpd.p, g0, g1, pb[h], W, seld.p, stat.p + 7);
+        CK(cudaGetLastError());
+        CK(cudaEventRecord(ev.e[4 * h + 1]));
+        CK(cudaMemsetAsync(next.p, 0, sizeof(int)));
+        kern<<<std::min(slots, g1 - g0), NT, ksh>>>(
+            Xs.p, QN.p, cend.p, Rt.p, RN2.p, qidd.p, cod.p, nbrd.p, d, dp, M, k, B, cap, (float)(tf ? mt : mc), grpd.p,
+            g0, g1, pb[h], W, seld.p, next.p, bu.p, bl.p, bp.p, bd.p, bi.p, oid.p + h * ob, od.p + h * ob, stat.p, fail.p);
+        CK(cudaGetLastError());
+        CK(cudaEventRecord(ev.e[4 * h + 2]));
+        CK(cudaMemcpyAsync(hid.p + h * ob, oid.p + h * ob, (size_t)nr[h] * k * sizeof(int32_t),
+                           cudaMemcpyDeviceToHost));
+        CK(cudaMemcpyAsync(hd.p + h * ob, od.p + h * ob, (size_t)nr[h] * k * sizeof(double), cudaMemcpyDeviceToHost));
+        CK(cudaEventRecord(ev.e[4 * h + 3]));
+        if (nbat) put(h ^ 1);  // the previous batch's, during this one (its buffers are written again after put)
         g0 = g1;
     }
+    put((nbat - 1) & 1);
     int f = 0;
     unsigned long long s[8];
     CK(cudaMemcpy(&f, fail.p, sizeof(int), cudaMemcpyDeviceToHost));
@@ -1623,11 +1762,12 @@ void run(int dev, const std::vector<int4> &grp, int ga, int gb, const float *X, 
     st[12] = tf;
 }
 
-// stats (ENG_NSTATS): [0] ns upload and sort, [1] ns cells (k_cells), [2] ns search (k_search), [3] ns results to
-// the host (the slowest device's), [4] rows of the rows' own cells (summed), [5] pairs computed, [6] pairs of a row's
-// own cells, [7] candidates kept, [8] tightenings, [9] last resorts, [10] groups, [11] blocks, [12] 1 on the tensor
-// cores. devs: the devices (ndev 0: the current one); each searches whole groups, those of about n / ndev rows, with
-// all of X: the result does not depend on the devices.
+// stats (ENG_NSTATS): [0] ns upload and sort, [1] ns cells (k_cells), [2] ns search (k_search), [3] ns the host's
+// putting the results in place, during the next batch's search but the last's (the slowest device's), [4] rows of
+// the rows' own cells (summed), [5] pairs computed, [6] pairs of a row's own cells, [7] candidates kept, [8]
+// tightenings, [9] last resorts, [10] groups, [11] blocks, [12] 1 on the tensor cores. devs: the devices (ndev 0: the
+// current one); each searches whole groups, those of about n / ndev rows, with all of X: the result does not depend
+// on the devices.
 void search(const float *X, int64_t n, int d, int k, const int32_t *qid, const int32_t *co, int C, const float *cen,
             const int32_t *nbr, int M, int64_t R, int threads, const int *devs, int ndev, Kept *kept, int64_t *idx64,
             double *dist64, int32_t *idx32, float *dist32, int64_t *st) {

@@ -73,6 +73,10 @@ nested subsets (t1m: 1,067,882 rows, t10m: 10,014,612 rows, 50 PCs).
 | s8 | same build, ECA_NEIGHBORS_CUDA_TF32=0 | t1m | 0.95 | 0.17 | 0.703 | 0.755 | 1.06 | | |
 | s8 | | t1m | 0.99 | 0.17 | 0.648 | 0.854 | 1.01 | | |
 | s8 | | t10m | 0.95 | 1.49 | 9.62 | 0.764 | 12.9 | 76.4 | yes |
+| o2 | the results put in place during the next batch's search (o1); the cells chosen in registers (below) | t1m | 0.95 | 0.17 | 0.426 (cells 0.035) | 0.755 | 0.69 | 3.14 | yes |
+| o2 | same build, ECA_NEIGHBORS_CUDA_TF32=0 | t1m | 0.95 | 0.17 | 0.756 | 0.755 | 1.01 | | |
+| o2 | | t1m | 0.99 | 0.17 | 0.703 | 0.854 | 0.96 | | |
+| o2 | | t10m | 0.95 | 1.53 | 9.68 (cells 0.58) | 0.764 | 12.2 | 76.5 | yes |
 
 "own pairs" = the fraction of the computed pairs that belong to a row's own chosen cells (the rest is tile padding and
 cells chosen by other rows of the group). g1 computed each group's union of cells for all its 64 rows: two thirds of
@@ -262,6 +266,27 @@ s1 alone was slower: smaller chunks, more barriers, and the first tightening aft
 16 % more tightenings). Rejected: fewer kth bits during the search (s4: 1 % at 8 bits for 2 last resorts; 6 and 4 keep
 more and fall to the last resort), the masked test (s5: the predicated stores cost more than the branches they
 replace; 12 bytes spilled).
+
+### Around the search (o1, o2, `tb3.sh`)
+
+s8's GPU part of t10m, 11.46 s: upload 0.10, cells (k_cells) 0.93, search 9.62, results 0.46 (copied back and put
+in each row's place by the host, 4 threads), one after the other in batches of about 1 GB (2 on t10m).
+
+- o1: batches of at most an eighth of the rows, two sets of result buffers (device and pinned host); the host puts
+  batch b's results in place while the device chooses and searches batch b + 1 (the copies and the kernels in stream
+  order on the default stream, an event a batch; kernel times from events since). GPU part 11.46 -> 11.04 s, total 12.94
+  -> 12.51 s on t10m; t1m total 0.760 -> 0.714 s. The search's own time rose a little (t1m 0.396 -> 0.426 s: eight
+  launches, eight tails).
+- o2: k_cells spent most of its instructions in the 31-step search for F, each step reading every cell's bound and
+  size from shared memory again (ncu on t1m, M 64: 61 ms, 2,437 warp instructions a row, issue slots busy 58 %,
+  occupancy 47 %). k_cells_r holds a lane's cells (j = lane + 32 i, i < NI; NI 1, 2, 3, 5, 9, 17: up to 543
+  neighbour cells) and their bounds in registers, computes a lane's dot products side by side (each still a chain in
+  dimension order) and starts the search at the highest bit where the smallest and largest bound differ (F lies
+  between them). Past 543 cells k_cells as before (tested with ENG_CELLS_SH=1). Cells t1m 0.064 -> 0.035 s, t10m 0.94
+  -> 0.58 s; GPU part of t10m 10.69 s, total 12.22 s.
+
+Same result as the CPU's, bit for bit (t1m, t10m); 24 passed, 1 skipped (both k_cells kernels); the build for every
+architecture (70, 75, 80, 86, 89, 90; `snap/s8a`) passed the same tests on the A30.
 
 ### cuVS 26.10 on the same GPU (2026-12-07, `cuvs.sh`, `bench_cuvs.py`, job 55100720)
 
