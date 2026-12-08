@@ -13,7 +13,7 @@ import os
 import numpy as np
 import scipy.sparse as sp
 
-__version__ = "0.0.3"
+__version__ = "0.0.4"
 __all__ = ["knn", "knn_counts", "snn"]
 
 # target rows per k-means cell (the result does not depend on it, only the time): 512 is at most 5 % above the

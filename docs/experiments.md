@@ -329,6 +329,25 @@ CPU: 9.5x the 16 Sapphire Rapids cores of the same node, 7.9x the 314 s of 24 EP
 host memory of the process 52 GB (X, the GPU's and the CPU's results); the device memory was not measured (X and the
 residuals 21.4 GB each, by the sizes).
 
+### Four GPUs (2026-12-08, `job-multi.sh`, job 55132510, snap/o2a = 75214da)
+
+gpu partition sh04-01n12: 4 L40S (46 GB, sm_89; PCIe, `SYS` between every pair: the GPUs hang off the two sockets'
+NUMA nodes), 16 cores of Xeon Gold 6426Y. The suite with every device: 25 passed (the test on several devices ran).
+t10m, k 15, recall 0.95, end to end by knn(device="cuda", devices=n) after a warm-up (`bench_multi.py`):
+
+| devices | total s, TF32 | total s, float32 | same as 1 device |
+|---|---|---|---|
+| 1 | 4.260 | 4.465 | |
+| 2 | 2.589 | 2.922 | yes |
+| 4 | 2.805 | 3.066 | yes |
+
+The CPU's search of the same input (16 threads, v4) 15.95 s, the same result bit for bit; recall 0.94955 on every
+count. Two devices 1.65x, four slower than two: each device gets all of X from pageable host memory (2 GB here,
+devices 1 to 3 at the same time; device 0 has it from the index) and computes every row's residual, a cost that
+does not shrink with more devices, and the index and the budget (about 0.6 s) stay serial. Not measured part by
+part (`bench_devs.py` prints the parts; next GPU job). Ways for later: copy device 0's sorted rows and residuals to
+the others peer to peer instead of from the host; give a device only the cells its groups search.
+
 ### Wheels with the GPU search (2026-12-08, `wheels-try.n5LW`, `relcheck.sh`, `cpucheck.sh`)
 
 `tools/build-wheels.sh` of 75214da with CUDA 12.8 (one object, every architecture 70 to 90, per kind), 8 to 9 minutes
