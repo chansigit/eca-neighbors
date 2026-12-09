@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "eca-neighbors"
-version = "0.0.4"
+version = "0.0.5"
 description = "Exact or approximate k-nearest neighbours and the shared-nearest-neighbour graph for single-cell embeddings, built for the ECA project"
 readme = "README.md"
 requires-python = ">=3.10"

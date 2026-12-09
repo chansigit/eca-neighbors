@@ -20,7 +20,31 @@ CUDA_OBJ = os.environ.get("ECA_NEIGHBORS_CUDA_OBJ", "")
 CUDA_ARCHS = os.environ.get("ECA_NEIGHBORS_CUDA_ARCHS", "70,75,80,86,89,90").split(",")
 
 
+# The C interface (eca_neighbors.h, capi.c): libeca_neighbors.so and libeca_neighbors_v4.so next to the modules,
+# compiled as _core and _core_v4 are (the same flags, symbols hidden but the interface's). Their version string is the
+# package's plus ECA_NEIGHBORS_LOCAL when set (a build from an unreleased commit: "+g<commit>").
+V4 = ["-march=x86-64-v4", "-mavx512vnni"]
+LIBS = [("libeca_neighbors", [march] if march else []), ("libeca_neighbors_v4", V4)]
+
+
 class BuildExt(build_ext):
+    def run(self):
+        super().run()
+        out = os.path.dirname(self.get_ext_fullpath("eca_neighbors._core"))
+        version = self.distribution.get_version() + os.environ.get("ECA_NEIGHBORS_LOCAL", "")
+        for name, flags in LIBS:
+            objs = self.compiler.compile(
+                ["eca_neighbors/capi.c"],
+                output_dir=os.path.join(self.build_temp, name),
+                include_dirs=["eca_neighbors"],
+                macros=[("ECA_NEIGHBORS_VERSION", f'"{version}"')],
+                extra_postargs=base + flags + ["-fvisibility=hidden"],
+                depends=["eca_neighbors/_knn.h", "eca_neighbors/eca_neighbors.h"],
+            )
+            self.compiler.link_shared_object(
+                objs, os.path.join(out, f"{name}.so"), extra_postargs=["-fopenmp", f"-Wl,-soname,{name}.so"]
+            )
+
     def build_extension(self, ext):
         if ext.name == "eca_neighbors._gpu":
             obj = CUDA_OBJ
@@ -48,7 +72,7 @@ def ext(name, flags):
     )
 
 
-exts = [ext("_core", [march] if march else []), ext("_core_v4", ["-march=x86-64-v4", "-mavx512vnni"])]
+exts = [ext("_core", [march] if march else []), ext("_core_v4", V4)]
 if CUDA:
     exts.append(Extension(
         "eca_neighbors._gpu",

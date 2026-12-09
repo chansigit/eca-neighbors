@@ -23,6 +23,33 @@ Machine: the session's allocation on sh02-06n71 (Intel Xeon Gold 5118, 2.3 GHz, 
 with other jobs: the load is printed with every line. CPU seconds (process time) are the stable number; wall clock
 moves with the load.
 
+## 0.0.5: a C interface (2026-12-08, branch `capi`)
+
+eca-olap (a Rust service that dlopens the engines) asked for the search without Python (its session
+eca-olap-b-neighbors-7f; owner: "做，发 0.0.5"), and its doublet part (eca-olap-d-doublet-2d) for `knn_counts`.
+`eca_neighbors.h` and `capi.c` (en_knn as `_core.pyx` calls it, the package's defaults), built by setup.py into
+`libeca_neighbors.so` and `libeca_neighbors_v4.so` with the flags of `_core` and `_core_v4`, only the five functions
+exported. `en_lut_init` now runs once per process (pthread_once): calls may run in several threads at once, and
+each wrote the same table again. Runs: `runs/eca-neighbors-capi-20261208/`.
+
+- Tests (`tests/test_capi.py`, ctypes): 28 passed, 3 skipped (GPU) on Zen 4 (EPYC 8224P, dev).
+- Tahoe 1M (`bigcheck.py`, Zen 4, 4 CPUs): both libraries at 4 and 2 threads give `knn(compact=True)`'s result bit
+  for bit, approximate (recall 0.95, all 1,067,882 rows) and exact (the first 200,000); `knn_counts` (30 % marked)
+  too. Time against the Python call (the v4 module): approximate 3.03 s; v4 library 2.94 s, v3 3.51 s; exact 1.63 s,
+  1.61 s, 1.79 s.
+- Memory of one call beyond X and the outputs (`mem.py`: peak RSS reset before the call, 1M rows, 4 threads), bytes
+  a row:
+
+  | library | d | exact | approximate |
+  |---|---|---|---|
+  | v3 | 10 | 81-93 | 88-93 |
+  | v3 | 50 | 244 | 254 |
+  | v4 | 10 | 65-93 | 73-93 |
+  | v4 | 50 | 107 | 117 |
+
+  The v3 build keeps a copy of X in its cells' order (4 d bytes a row), the v4 build int8 residuals (d bytes);
+  k (15, 30) changes nothing beyond the outputs.
+
 ## 0.0.4: GPU search (2026-12-07, branch `gpu`)
 
 Owner 2026-12-07: the approximate search on the GPU, the same index and calibration as the CPU's, rival cuVS. At

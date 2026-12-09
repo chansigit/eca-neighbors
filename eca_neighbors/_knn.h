@@ -48,7 +48,7 @@
 
 static int32_t en_lut[256][8]; /* lanes of each 8-bit mask, set bits first: AVX2 compress store */
 
-static void en_lut_init(void) {
+static void en_lut_fill(void) {
     for (int m = 0; m < 256; m++) {
         int c = 0;
         for (int b = 0; b < 8; b++)
@@ -56,6 +56,14 @@ static void en_lut_init(void) {
         while (c < 8) en_lut[m][c++] = 0;
     }
 }
+
+/* once per process: calls may run in several threads at once (the C interface, eca_neighbors.h) */
+#if defined(__linux__) && defined(_OPENMP)
+static pthread_once_t en_lut_once = PTHREAD_ONCE_INIT;
+static void en_lut_init(void) { pthread_once(&en_lut_once, en_lut_fill); }
+#else
+static void en_lut_init(void) { en_lut_fill(); }
+#endif
 
 /* dot products of EN_R points (q[r], d floats each) with the 16 candidates of group g (d x 16 floats), a[2 r] and
  * a[2 r + 1] the first and the last 8. With AVX-512 (the x86-64-v4 build) each point's 16 in one register: every

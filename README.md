@@ -57,6 +57,19 @@ the (first) GPU, the row budget from them on the CPU, then the rows are searched
   and 22 s for 0.979 with NN-descent (1.07M rows; docs/experiments.md). On one H100: 10.0M rows 1.8 s; all of
   Tahoe-100M (95.6M rows) 39.8 s against 377 s on 16 Sapphire Rapids cores of the same node (314 s on 24 Zen 4).
 
+## C interface (since 0.0.5)
+
+For callers without Python (eca-olap): `eca_neighbors/eca_neighbors.h` and two shared libraries in the wheel's
+`eca_neighbors/` directory, `libeca_neighbors.so` (x86-64-v3) and `libeca_neighbors_v4.so` (x86-64-v4 + AVX-512
+VNNI), with libgomp from `eca_neighbors.libs/` (their RUNPATH). `eca_neighbors_abi()` (= `ECA_NEIGHBORS_ABI`, 1),
+`eca_neighbors_version()`, `eca_neighbors_init()` (NULL when the build runs on this CPU), `eca_neighbors_knn` (int32
+indices, float32 distances: `knn(..., compact=True)`) and `eca_neighbors_knn_counts` (`knn_counts`), each with
+`approx` and `recall`. The same results as the Python functions of the same version, bit for bit, for any number of
+threads and from either library; reentrant, no environment variables; the header has the contract.
+Memory beyond X and the outputs (int32 + float32, 8 k bytes a row), measured on Tahoe 1M on Zen 4: about 4 d + 50
+bytes a row with `libeca_neighbors.so` (it keeps X in its cells' order), d + 70 with `libeca_neighbors_v4.so` (int8
+residuals instead); 254 / 117 bytes at d 50, approximate (exact 244 / 107).
+
 Install: `pip install eca-neighbors`. PyPI has wheels for Linux on x86-64, CPython 3.10 to 3.13, glibc 2.17 or newer
 (CentOS 7 included: 0.0.2 checked there 2026-12-06, the same neighbours as scipy's cKDTree; numpy 2.3 and later have
 no wheels for glibc 2.17, so there `pip install --prefer-binary eca-neighbors` lets pip pick a numpy and scipy that
