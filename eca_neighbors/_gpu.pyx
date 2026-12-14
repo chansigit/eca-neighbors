@@ -15,9 +15,9 @@ cdef extern from *:
     """
     #include <stdint.h>
     extern "C" int eng_device_count(void);
-    extern "C" int eng_index(const float *X, int64_t n, int d, int k, int cell, int threads, int dev, int32_t *qid,
-                             int32_t *rc, int *Cp, int32_t **cop, float **cenp, int *Sp, int32_t **tip, void **keptp,
-                             int64_t *stats, char *err, int errlen);
+    extern "C" int eng_index(const float *X, int64_t n, int d, int k, int cell, int threads, const int *devs,
+                             int ndev, int32_t *qid, int32_t *rc, int *Cp, int32_t **cop, float **cenp, int *Sp,
+                             int32_t **tip, void **keptp, int64_t *stats, char *err, int errlen);
     extern "C" void eng_kept_free(void *kept);
     extern "C" int eng_search(const float *X, int64_t n, int d, int k, const int32_t *qid, const int32_t *co, int C,
                               const float *cen, const int32_t *nbr, int M, int64_t R, int threads, const int *devs,
@@ -25,9 +25,9 @@ cdef extern from *:
                               int64_t *stats, char *err, int errlen);
     """
     int eng_device_count() nogil
-    int eng_index(const float *X, int64_t n, int d, int k, int cell, int threads, int dev, int32_t *qid, int32_t *rc,
-                  int *Cp, int32_t **cop, float **cenp, int *Sp, int32_t **tip, void **keptp, int64_t *stats,
-                  char *err, int errlen) nogil
+    int eng_index(const float *X, int64_t n, int d, int k, int cell, int threads, const int *devs, int ndev,
+                  int32_t *qid, int32_t *rc, int *Cp, int32_t **cop, float **cenp, int *Sp, int32_t **tip,
+                  void **keptp, int64_t *stats, char *err, int errlen) nogil
     void eng_kept_free(void *kept) nogil
     int eng_search(const float *X, int64_t n, int d, int k, const int32_t *qid, const int32_t *co, int C,
                    const float *cen, const int32_t *nbr, int M, int64_t R, int threads, const int *devs, int ndev,
@@ -43,20 +43,20 @@ def device_count():
 
 
 cdef class Kept:
-    """The rows index() left on its device for search() (freed by the search there, or with this object)."""
+    """The rows index() left on its devices for search() (freed by the search there, or with this object)."""
     cdef void *p
 
     def __dealloc__(self):
         eng_kept_free(self.p)
 
 
-def index(const float[:, ::1] X, int k, int cell, int threads, int dev=-1, bint keep=False):
+def index(const float[:, ::1] X, int k, int cell, int threads, devices=(), bint keep=False):
     """(qid int32 n, rc int32 n, co int32 C + 1, cen float32 C x d, ti int32 S x k, stats int64[4]: ns upload,
-    k-means, the rest of the index, the calibration rows' search, kept): the approximate search's index on device dev
-    (-1: the current one), the same as the CPU's (en_index_build): the row at each sorted position, each row's cell,
-    the cells' first sorted positions and their centres; and the exact k nearest rows of the calibration's S rows
-    (en_calibrate's; k 0: none), for _core.calibrate. keep: the rows stay on the device for search(kept=) (kept,
-    else None)."""
+    k-means, the rest of the index, the calibration rows' search, kept): the approximate search's index on the first of
+    the devices (empty: the current one), the same as the CPU's (en_index_build): the row at each sorted position, each
+    row's cell, the cells' first sorted positions and their centres; and the exact k nearest rows of the calibration's
+    S rows (en_calibrate's; k 0: none), for _core.calibrate. keep: the rows stay on every device for search(kept=)
+    (kept, else None), X read once for all of them."""
     cdef int64_t n = X.shape[0]
     cdef int d = X.shape[1], C = 0, S = 0, ret
     cdef char err[512]
@@ -68,11 +68,14 @@ def index(const float[:, ::1] X, int k, int cell, int threads, int dev=-1, bint 
     qid = np.empty(n, dtype=np.int32)
     rc = np.empty(n, dtype=np.int32)
     stats = np.zeros(4, dtype=np.int64)
+    dv = np.ascontiguousarray(list(devices) or [0], dtype=np.intc)
+    cdef int[::1] dvv = dv
+    cdef int ndev = len(devices)
     cdef int32_t[::1] q = qid, r = rc
     cdef int64_t[::1] s = stats
     with nogil:
-        ret = eng_index(&X[0, 0], n, d, k, max(cell, 16), threads, dev, &q[0], &r[0], &C, &cop, &cenp, &S, &tip, kpp,
-                        &s[0], err, 512)
+        ret = eng_index(&X[0, 0], n, d, k, max(cell, 16), threads, &dvv[0], ndev, &q[0], &r[0], &C, &cop, &cenp, &S,
+                        &tip, kpp, &s[0], err, 512)
     if ret:
         raise RuntimeError(err.decode(errors="replace"))
     try:

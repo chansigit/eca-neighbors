@@ -1384,6 +1384,19 @@ static int en_prep(const float *X, int n, int d, int k, int threads, int cell, i
     return 0;
 }
 
+/* How many of the m values at X are NaN, infinite or beyond 1e15 in magnitude, read as bits (no float compare, so
+ * no compiler option can let a NaN pass): 0x58635fa9 is float 1e15 = 999999986991104, the largest float <= 1e15. */
+static int64_t en_unbounded(const float *X, int64_t m, int threads) {
+    int64_t bad = 0;
+#pragma omp parallel for reduction(+ : bad) schedule(static) num_threads(threads)
+    for (int64_t i = 0; i < m; i++) {
+        uint32_t u;
+        memcpy(&u, X + i, 4);
+        bad += (u & 0x7fffffffu) > 0x58635fa9u;
+    }
+    return bad;
+}
+
 /* The approximate search's plan for another device (eca_neighbors' GPU search, _gpu.cu): en_knn's index and
  * calibration, then the row at each sorted position (qid, n, the caller's) and, malloc'ed for the caller to free,
  * the cell offsets in sorted positions (*cop, C + 1) and the centres (*cenp, C x d), and each cell's *Mp neighbour

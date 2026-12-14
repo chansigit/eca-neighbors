@@ -107,27 +107,42 @@ struct Dev {  // device memory, freed with the object
 template <class T>
 struct Pinned {  // page-locked host memory
     T *p = nullptr;
-    explicit Pinned(size_t n) { if (n) CK(cudaMallocHost(&p, n * sizeof(T))); }
+    explicit Pinned(size_t n) { if (n) CK(cudaHostAlloc(&p, n * sizeof(T), cudaHostAllocPortable)); }  // any device's
     ~Pinned() { if (p) cudaFreeHost(p); }
     Pinned(const Pinned &) = delete;
     Pinned &operator=(const Pinned &) = delete;
 };
 
-// The rows left on a device by eng_index for eng_search (input order, padded to dp), freed with the object
+// The rows eng_index leaves on its devices for eng_search (input order, padded to dp), each freed by the search there
+// or with the object
 struct Kept {
-    int dev = -1;
     int64_t n = 0;
     int d = 0;
-    float *Xd = nullptr;
-    float *take() { return __atomic_exchange_n(&Xd, (float *)nullptr, __ATOMIC_ACQ_REL); }  // once
+    std::vector<int> dev;
+    std::vector<float *> Xd;  // Xd[i] on dev[i]
+    float *take(int dv) {  // device dv's rows, once
+        for (size_t i = 0; i < dev.size(); i++)
+            if (dev[i] == dv) return __atomic_exchange_n(&Xd[i], (float *)nullptr, __ATOMIC_ACQ_REL);
+        return nullptr;
+    }
     ~Kept() {
-        if (!Xd) return;
         int cur = 0;
         cudaGetDevice(&cur);
-        cudaSetDevice(dev);
-        cudaFree(Xd);
+        for (size_t i = 0; i < dev.size(); i++)
+            if (Xd[i]) {
+                cudaSetDevice(dev[i]);
+                cudaFree(Xd[i]);
+            }
         cudaSetDevice(cur);
     }
+};
+
+struct Stream {  // a stream that does not wait for the default one
+    cudaStream_t s = nullptr;
+    Stream() { CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking)); }
+    ~Stream() { if (s) cudaStreamDestroy(s); }
+    Stream(const Stream &) = delete;
+    Stream &operator=(const Stream &) = delete;
 };
 
 struct Events {  // CUDA events, destroyed with the object
@@ -138,20 +153,6 @@ struct Events {  // CUDA events, destroyed with the object
 
 template <class T>
 void up(T *dst, const T *src, size_t n) { CK(cudaMemcpy(dst, src, n * sizeof(T), cudaMemcpyHostToDevice)); }
-
-__global__ void k_inverse(const int32_t *qid, int64_t n, int32_t *pos) {
-    for (int64_t p = blockIdx.x * (int64_t)blockDim.x + threadIdx.x; p < n; p += (int64_t)gridDim.x * blockDim.x)
-        pos[qid[p]] = (int32_t)p;
-}
-
-// rows i0 .. i0 + m of X (Xc) to their sorted positions in Xs
-__global__ void k_scatter(const float *Xc, int64_t i0, int64_t m, int d, int dp, const int32_t *pos, float *Xs) {
-    const int64_t tot = m * d;
-    for (int64_t e = blockIdx.x * (int64_t)blockDim.x + threadIdx.x; e < tot; e += (int64_t)gridDim.x * blockDim.x) {
-        const int64_t i = e / d;
-        Xs[(int64_t)pos[i0 + i] * dp + (e - i * d)] = Xc[e];
-    }
-}
 
 // Xs[p] = Xd[qid[p]] (rows of dp floats)
 __global__ void k_rows_by(const float *Xd, const int32_t *qid, int64_t n, int dp, float *Xs) {
@@ -1496,30 +1497,75 @@ int calib_rows(const float *Xd, const float *RN, const int32_t *qid, const int32
     return S;
 }
 
-// en_index_build's index, bit for bit, on device dev (-1: the current one): the k-means cells (above), their means
-// (en_cell_sums: in double, in the rows' order; the empty cells dropped), each row's rho, the rows by cell, then rho
-// descending, then row; then (k > 0, n > k) the calibration rows' k nearest (calib_rows). Out: qid (n: the row at
-// each sorted position), rc (n: each row's cell), co (C + 1: the cells' first sorted positions), cen (C x d), ti (S x
-// k); kept (not NULL): the rows left on the device for the search. st: [0] ns upload, [1] ns k-means, [2] ns the rest
-// of the index, [3] ns the calibration rows' search.
-void build_index(const float *X, int64_t n, int d, int k, int cell, int threads, int dev, int32_t *qid, int32_t *rc,
-                 std::vector<int32_t> &co, std::vector<float> &cen, std::vector<int32_t> &ti, Kept *kept,
-                 int64_t *st) {
+// X (n x d) onto the devices dv in input order, rows padded to dp with zeros (Xd[i] on dv[i], n x dp floats): the
+// host's threads fill two page-locked buffers in turn, each copied to every device while the other is filled
+void upload(const float *X, int64_t n, int d, int dp, const std::vector<int> &dv, float *const *Xd, int threads) {
+    const int64_t ch = std::min<int64_t>(n, std::max<int64_t>(1, (16 << 20) / (4 * (int64_t)dp)));  // 16 MB
+    Pinned<float> hb((size_t)2 * ch * dp);
+    std::vector<std::unique_ptr<Events>> ev;  // device i's: [h] buffer h copied
+    for (int v : dv) {
+        CK(cudaSetDevice(v));
+        ev.emplace_back(new Events);
+    }
+    for (int64_t a = 0, it = 0; a < n; a += ch, it++) {
+        const int h = it & 1;
+        const int64_t m = std::min(ch, n - a);
+        float *b = hb.p + (size_t)h * ch * dp;
+        for (auto &e : ev) CK(cudaEventSynchronize(e->e[h]));
+#pragma omp parallel for schedule(static) num_threads(threads)
+        for (int64_t r = 0; r < m; r++) {
+            std::memcpy(b + r * dp, X + (a + r) * d, sizeof(float) * d);
+            std::memset(b + r * dp + d, 0, sizeof(float) * (dp - d));
+        }
+        for (size_t i = 0; i < dv.size(); i++) {
+            CK(cudaSetDevice(dv[i]));
+            CK(cudaMemcpyAsync(Xd[i] + a * dp, b, sizeof(float) * m * dp, cudaMemcpyHostToDevice));
+            CK(cudaEventRecord(ev[i]->e[h]));
+        }
+    }
+    for (int v : dv) {
+        CK(cudaSetDevice(v));
+        CK(cudaDeviceSynchronize());
+    }
+}
+
+// en_index_build's index, bit for bit, on the first of the devices devs (ndev 0: the current one): the k-means cells
+// (above), their means (en_cell_sums: in double, in the rows' order; the empty cells dropped), each row's rho, the rows
+// by cell, then rho descending, then row; then (k > 0, n > k) the calibration rows' k nearest (calib_rows). Out: qid
+// (n: the row at each sorted position), rc (n: each row's cell), co (C + 1: the cells' first sorted positions), cen
+// (C x d), ti (S x k); kept (not NULL): the rows left on every device for the search, X read once for all. st: [0] ns
+// upload, [1] ns k-means, [2] ns the rest of the index, [3] ns the calibration rows' search.
+void build_index(const float *X, int64_t n, int d, int k, int cell, int threads, const int *devs, int ndev,
+                 int32_t *qid, int32_t *rc, std::vector<int32_t> &co, std::vector<float> &cen,
+                 std::vector<int32_t> &ti, Kept *kept, int64_t *st) {
     auto t0 = std::chrono::steady_clock::now();
-    if (dev >= 0) CK(cudaSetDevice(dev));
+    int dev = 0;
     CK(cudaGetDevice(&dev));
+    const int dp = (d + 7) / 8 * 8;
+    Kept rows;  // X on the index's device, and with kept on the others too
+    rows.n = n;
+    rows.d = d;
+    rows.dev.assign(devs, devs + (kept ? ndev : std::min(ndev, 1)));
+    if (rows.dev.empty()) rows.dev.push_back(dev);
+    for (int v : rows.dev) {
+        CK(cudaSetDevice(v));
+        rows.Xd.push_back(nullptr);
+        check(cudaMalloc(&rows.Xd.back(), sizeof(float) * (size_t)n * dp), "cudaMalloc of the rows");
+    }
+    upload(X, n, d, dp, rows.dev, rows.Xd.data(), threads);
+    dev = rows.dev[0];
+    CK(cudaSetDevice(dev));
+    const float *Xd = rows.Xd[0];
     cudaDeviceProp pr;
     CK(cudaGetDeviceProperties(&pr, dev));
-    const int nb = pr.multiProcessorCount * 8, dp = (d + 7) / 8 * 8;
-    Dev<float> Xd((size_t)n * dp), RN(n);
-    CK(cudaMemset(Xd.p, 0, sizeof(float) * (size_t)n * dp));
-    CK(cudaMemcpy2D(Xd.p, dp * sizeof(float), X, d * sizeof(float), d * sizeof(float), n, cudaMemcpyHostToDevice));
-    k_norms<<<nb, 256>>>(Xd.p, n, d, dp, RN.p);
+    const int nb = pr.multiProcessorCount * 8;
+    Dev<float> RN(n);
+    k_norms<<<nb, 256>>>(Xd, n, d, dp, RN.p);
     CK(cudaDeviceSynchronize());
     st[0] = ns_since(t0);
     t0 = std::chrono::steady_clock::now();
     Dev<int32_t> a1(n);
-    const int Ct = kcells(Xd.p, RN.p, n, d, dp, cell, threads, nb, a1.p);
+    const int Ct = kcells(Xd, RN.p, n, d, dp, cell, threads, nb, a1.p);
     CK(cudaDeviceSynchronize());
     st[1] = ns_since(t0);
     t0 = std::chrono::steady_clock::now();
@@ -1528,7 +1574,7 @@ void build_index(const float *X, int64_t n, int d, int k, int cell, int threads,
         Dev<int32_t> ord(n), off(Ct + 1);
         Dev<double> acc((size_t)Ct * d);
         bucket(a1.p, n, Ct, ord.p, off.p, nb);
-        k_sums<<<nb, 256>>>(Xd.p, d, dp, nullptr, ord.p, off.p, Ct, acc.p);
+        k_sums<<<nb, 256>>>(Xd, d, dp, nullptr, ord.p, off.p, Ct, acc.p);
         CK(cudaGetLastError());
         std::vector<int32_t> oh(Ct + 1);
         std::vector<double> ah((size_t)Ct * d);
@@ -1553,7 +1599,7 @@ void build_index(const float *X, int64_t n, int d, int k, int cell, int threads,
                     cudaMemcpyHostToDevice));
     up(mapd.p, map.data(), Ct);
     k_gather<<<nb, 256>>>(mapd.p, a1.p, n, rcd.p);
-    k_rho<<<nb, 256>>>(Xd.p, d, dp, rcd.p, cend.p, n, key.p);
+    k_rho<<<nb, 256>>>(Xd, d, dp, rcd.p, cend.p, n, key.p);
     k_iota<<<nb, 256>>>(v0.p, n);
     int bits = 1;
     while ((1ll << bits) < C) bits++;
@@ -1573,14 +1619,13 @@ void build_index(const float *X, int64_t n, int d, int k, int cell, int threads,
     st[2] = ns_since(t0);
     t0 = std::chrono::steady_clock::now();
     ti.clear();
-    if (k > 0 && n > k) calib_rows(Xd.p, RN.p, v0.p, rcd.p, co, cend.p, key.p, n, d, dp, k, nb, ti);
+    if (k > 0 && n > k) calib_rows(Xd, RN.p, v0.p, rcd.p, co, cend.p, key.p, n, d, dp, k, nb, ti);
     st[3] = ns_since(t0);
-    if (kept) {  // the rows stay on the device for the search
-        kept->dev = dev;
+    if (kept) {  // the rows stay on the devices for the search
         kept->n = n;
         kept->d = d;
-        kept->Xd = Xd.p;
-        Xd.p = nullptr;
+        kept->dev.swap(rows.dev);
+        kept->Xd.swap(rows.Xd);
     }
 }
 
@@ -1610,7 +1655,6 @@ void run(int dev, const std::vector<int4> &grp, int ga, int gb, const float *X, 
     const int G = (int)grp.size();
     const int dp = (d + 7) / 8 * 8;  // rows and centres padded with zeros: aligned, read 4 floats at a time
     Dev<float> Xs((size_t)n * dp), QN(n), cend((size_t)C * dp), CN(C);
-    CK(cudaMemset(Xs.p, 0, (size_t)n * dp * sizeof(float)));
     CK(cudaMemset(cend.p, 0, (size_t)C * dp * sizeof(float)));
     Dev<int32_t> qidd(n), cod(C + 1), nbrd((size_t)C * M);
     Dev<int4> grpd(G);
@@ -1620,22 +1664,14 @@ void run(int dev, const std::vector<int4> &grp, int ga, int gb, const float *X, 
     up(nbrd.p, nbr, (size_t)C * M);
     up(grpd.p, grp.data(), G);
     const int nb = pr.multiProcessorCount * 8;
-    float *xk = kept && kept->dev == dev && kept->n == n && kept->d == d ? kept->take() : nullptr;
-    if (xk) {  // the rows on the device already (the first of this device's shares)
-        k_rows_by<<<nb, 256>>>(xk, qidd.p, n, dp, Xs.p);
-        CK(cudaGetLastError());
-        CK(cudaDeviceSynchronize());
-        cudaFree(xk);
-    } else {  // X in its sorted order, in chunks of up to 64 MB
-        Dev<int32_t> pos(n);
-        k_inverse<<<nb, 256>>>(qidd.p, n, pos.p);
-        const int64_t ch = std::max<int64_t>(1, (64 << 20) / (4 * (int64_t)d));
-        Dev<float> stage((size_t)std::min<int64_t>(ch, n) * d);
-        for (int64_t i0 = 0; i0 < n; i0 += ch) {
-            const int64_t m = std::min(ch, n - i0);
-            up(stage.p, X + i0 * d, (size_t)m * d);
-            k_scatter<<<nb, 256>>>(stage.p, i0, m, d, dp, pos.p, Xs.p);
+    {  // the rows in sorted order, from eng_index's on this device (the first of this device's shares) or from X's
+        Dev<float> xi(0);
+        xi.p = kept && kept->n == n && kept->d == d ? kept->take(dev) : nullptr;
+        if (!xi.p) {
+            check(cudaMalloc(&xi.p, sizeof(float) * (size_t)n * dp), "cudaMalloc of the rows");
+            upload(X, n, d, dp, {dev}, &xi.p, threads);
         }
+        k_rows_by<<<nb, 256>>>(xi.p, qidd.p, n, dp, Xs.p);
         CK(cudaGetLastError());
         CK(cudaDeviceSynchronize());
     }
@@ -1685,39 +1721,58 @@ void run(int dev, const std::vector<int4> &grp, int ga, int gb, const float *X, 
     Dev<uint32_t> seld((size_t)std::min(brows, n) * W);
     Dev<int32_t> oid(2 * ob);
     Dev<double> od(2 * ob);
-    Pinned<int32_t> hid(2 * ob);
-    Pinned<double> hd(2 * ob);
+    // the results come back in pieces of about 8 MB, two at a time: the host puts one in place while the next copies
+    const int64_t pc = std::max<int64_t>(1, (8 << 20) / (12 * (int64_t)k));
+    Pinned<int32_t> hid((size_t)2 * pc * k);
+    Pinned<double> hd((size_t)2 * pc * k);
+    Stream cs;
+    Events pe;  // piece buffer j & 1 copied
     Dev<unsigned long long> stat(8);
     Dev<int> next(1), fail(1);
     CK(cudaMemset(stat.p, 0, 8 * sizeof(unsigned long long)));
     CK(cudaMemset(fail.p, 0, sizeof(int)));
-    Events ev;  // batch h & 1: [4 h] before k_cells, [4 h + 1] before k_search, [4 h + 2] after it, [4 h + 3] copied
+    Events ev;  // batch h & 1: [4 h] before k_cells, [4 h + 1] before k_search, [4 h + 2] after it
     int64_t pb[2] = {0, 0}, nr[2] = {0, 0};
     auto put = [&](int h) {  // batch h's results to their rows' places
         float ms = 0;
-        CK(cudaEventSynchronize(ev.e[4 * h + 3]));
+        CK(cudaEventSynchronize(ev.e[4 * h + 2]));
         CK(cudaEventElapsedTime(&ms, ev.e[4 * h], ev.e[4 * h + 1]));
         st[1] += (int64_t)(ms * 1e6);
         CK(cudaEventElapsedTime(&ms, ev.e[4 * h + 1], ev.e[4 * h + 2]));
         st[2] += (int64_t)(ms * 1e6);
         auto t1 = std::chrono::steady_clock::now();
-        const int32_t *hi = hid.p + h * ob;
-        const double *hdd = hd.p + h * ob;
+        const int np = (int)((nr[h] + pc - 1) / pc);
+        auto get = [&](int j) {  // piece j's copy into buffer j & 1
+            const int64_t a = j * pc, m = std::min(pc, nr[h] - a);
+            const size_t b = (size_t)(j & 1) * pc * k;
+            const size_t o = h * ob + a * k;
+            CK(cudaMemcpyAsync(hid.p + b, oid.p + o, m * k * sizeof(int32_t), cudaMemcpyDeviceToHost, cs.s));
+            CK(cudaMemcpyAsync(hd.p + b, od.p + o, m * k * sizeof(double), cudaMemcpyDeviceToHost, cs.s));
+            CK(cudaEventRecord(pe.e[j & 1], cs.s));
+        };
+        get(0);
+        for (int j = 0; j < np; j++) {
+            if (j + 1 < np) get(j + 1);  // into the buffer of piece j - 1, already put
+            CK(cudaEventSynchronize(pe.e[j & 1]));
+            const int64_t a = j * pc, m = std::min(pc, nr[h] - a);
+            const int32_t *hi = hid.p + (size_t)(j & 1) * pc * k;
+            const double *hdd = hd.p + (size_t)(j & 1) * pc * k;
 #pragma omp parallel for schedule(static) num_threads(threads)
-        for (int64_t r = 0; r < nr[h]; r++) {
-            const int64_t o = (int64_t)qid[pb[h] + r] * k;
-            const int32_t *si = hi + r * k;
-            const double *sd = hdd + r * k;
-            if (idx64)
-                for (int e = 0; e < k; e++) {
-                    idx64[o + e] = si[e];
-                    dist64[o + e] = sd[e];
-                }
-            else
-                for (int e = 0; e < k; e++) {
-                    idx32[o + e] = si[e];
-                    dist32[o + e] = (float)sd[e];
-                }
+            for (int64_t r = 0; r < m; r++) {
+                const int64_t o = (int64_t)qid[pb[h] + a + r] * k;
+                const int32_t *si = hi + r * k;
+                const double *sd = hdd + r * k;
+                if (idx64)
+                    for (int e = 0; e < k; e++) {
+                        idx64[o + e] = si[e];
+                        dist64[o + e] = sd[e];
+                    }
+                else
+                    for (int e = 0; e < k; e++) {
+                        idx32[o + e] = si[e];
+                        dist32[o + e] = (float)sd[e];
+                    }
+            }
         }
         st[3] += ns_since(t1);
     };
@@ -1743,11 +1798,7 @@ void run(int dev, const std::vector<int4> &grp, int ga, int gb, const float *X, 
             g0, g1, pb[h], W, seld.p, next.p, bu.p, bl.p, bp.p, bd.p, bi.p, oid.p + h * ob, od.p + h * ob, stat.p, fail.p);
         CK(cudaGetLastError());
         CK(cudaEventRecord(ev.e[4 * h + 2]));
-        CK(cudaMemcpyAsync(hid.p + h * ob, oid.p + h * ob, (size_t)nr[h] * k * sizeof(int32_t),
-                           cudaMemcpyDeviceToHost));
-        CK(cudaMemcpyAsync(hd.p + h * ob, od.p + h * ob, (size_t)nr[h] * k * sizeof(double), cudaMemcpyDeviceToHost));
-        CK(cudaEventRecord(ev.e[4 * h + 3]));
-        if (nbat) put(h ^ 1);  // the previous batch's, during this one (its buffers are written again after put)
+        if (nbat) put(h ^ 1);  // the previous batch's, during this one (its device buffers are written after put)
         g0 = g1;
     }
     put((nbat - 1) & 1);
@@ -1827,11 +1878,11 @@ extern "C" int eng_device_count(void) {
     return n;
 }
 
-// The index on device dev (-1: the current one); see build_index() above. co (C + 1) and cen (C x d) malloc'ed, for
-// the caller to free. Returns 0, or -1 with the reason in err.
-extern "C" int eng_index(const float *X, int64_t n, int d, int k, int cell, int threads, int dev, int32_t *qid,
-                         int32_t *rc, int *Cp, int32_t **cop, float **cenp, int *Sp, int32_t **tip, void **keptp,
-                         int64_t *stats, char *err, int errlen) {
+// The index on the first of the devices devs (ndev 0: the current one); see build_index() above. co (C + 1) and cen
+// (C x d) malloc'ed, for the caller to free. Returns 0, or -1 with the reason in err.
+extern "C" int eng_index(const float *X, int64_t n, int d, int k, int cell, int threads, const int *devs, int ndev,
+                         int32_t *qid, int32_t *rc, int *Cp, int32_t **cop, float **cenp, int *Sp, int32_t **tip,
+                         void **keptp, int64_t *stats, char *err, int errlen) {
     *cop = nullptr;
     *cenp = nullptr;
     *tip = nullptr;
@@ -1840,7 +1891,7 @@ extern "C" int eng_index(const float *X, int64_t n, int d, int k, int cell, int 
     try {
         std::vector<int32_t> co, ti;
         std::vector<float> cen;
-        build_index(X, n, d, k, cell, threads, dev, qid, rc, co, cen, ti, kept.get(), stats);
+        build_index(X, n, d, k, cell, threads, devs, ndev, qid, rc, co, cen, ti, kept.get(), stats);
         const int C = (int)co.size() - 1;
         *cop = (int32_t *)std::malloc(sizeof(int32_t) * (C + 1));
         *cenp = (float *)std::malloc(sizeof(float) * std::max<size_t>(1, (size_t)C * d));
@@ -1865,7 +1916,7 @@ extern "C" int eng_index(const float *X, int64_t n, int d, int k, int cell, int 
     }
 }
 
-// eng_index's rows left on the device, freed (NULL: nothing)
+// eng_index's rows left on the devices, freed (NULL: nothing)
 extern "C" void eng_kept_free(void *kept) { delete (Kept *)kept; }
 
 // The search on the devices devs (ndev 0: the current one); see search() above. kept (NULL or eng_index's): the rows

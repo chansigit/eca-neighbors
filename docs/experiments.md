@@ -23,6 +23,113 @@ Machine: the session's allocation on sh02-06n71 (Intel Xeon Gold 5118, 2.3 GHz, 
 with other jobs: the load is printed with every line. CPU seconds (process time) are the stable number; wall clock
 moves with the load.
 
+## Next: several GPUs (2026-12-09, branch `multi`)
+
+Owner: "要测多卡". Runs in `$GROUP_SCRATCH/chensj16/eca/runs/eca-neighbors-multi-20261209/` (`$M` below); builds by
+`eca-neighbors-gpu-20261207/build.sh` into its `snap/`.
+
+### How much of X a device reads (`$M/need.py`, CPU only)
+
+A device's groups read their own cell and its M neighbour cells, nothing else. The share of all rows that a device
+with 1/ndev of the groups reads (all its groups' cells and their neighbour cells; an upper bound, the budget R stops
+most rows short of M cells):
+
+| data | n | cells | M | 2 devices | 4 devices | 8 devices |
+|---|---|---|---|---|---|---|
+| t1m | 1,067,882 | 2,066 | 64 | 0.84-0.86 | 0.59-0.77 | 0.33-0.56 |
+| t10m | 10,014,612 | 19,490 | 128 | 0.83-0.86 | 0.55-0.64 | 0.32-0.44 |
+
+Uploading only those rows saves at most 40 % of the upload at 4 devices.
+
+### m1: those rows only, gathered by the host into page-locked buffers (job 55316523, `$M/parts2.sh`)
+
+0.0.5 copies all of X to each device but the first from pageable memory in 64 MB pieces (synchronous `cudaMemcpy`),
+then scatters it to the sorted order on the device. m1: the host's threads (threads / devices of them) gather the rows
+of the cells a device reads, in sorted order and padded, into two page-locked buffers of 32 MB, one filled while the
+other is copied (`cudaMemcpyAsync`, one copy per run of adjacent cells); the other rows stay zeros (never read).
+k_inverse and k_scatter are gone.
+
+sh04-01n09, 4 L40S, 16 cores; t10m, k 15, recall 0.95, `bench_devs.py` (index on device 0 with its rows kept, budget
+on the CPU, search on the first n devices; the parts in parentheses are the slowest device's). The suite on m1: 25
+passed; every count's result equal to the first count's.
+
+| version | devices | total | index | budget | search | (setup | cells | search | host) |
+|---|---|---|---|---|---|---|---|---|---|
+| 0.0.5 | 1 | 2.641 | 1.033 | 0.110 | 1.498 | 0.034 | 0.059 | 1.140 | 0.118 |
+| 0.0.5 | 2 | 2.067 | 0.961 | 0.103 | 1.004 | 0.209 | 0.033 | 0.610 | 0.131 |
+| 0.0.5 | 3 | 1.457 | 0.378 | 0.103 | 0.976 | 0.240 | 0.025 | 0.431 | 0.153 |
+| 0.0.5 | 4 | 1.397 | 0.390 | 0.106 | 0.901 | 0.248 | 0.020 | 0.345 | 0.163 |
+| m1 | 1 | 3.021 | 1.396 | 0.110 | 1.515 | 0.035 | 0.059 | 1.141 | 0.119 |
+| m1 | 2 | 1.642 | 0.593 | 0.109 | 0.940 | 0.145 | 0.033 | 0.610 | 0.119 |
+| m1 | 3 | 1.447 | 0.408 | 0.109 | 0.930 | 0.224 | 0.025 | 0.432 | 0.202 |
+| m1 | 4 | 1.609 | 0.615 | 0.108 | 0.886 | 0.294 | 0.020 | 0.345 | 0.227 |
+| m1 (4 first) | 4 | 1.929 | 0.988 | 0.113 | 0.827 | 0.322 | 0.021 | 0.345 | 0.246 |
+
+- The search kernels scale (1.14 -> 0.61 -> 0.43 -> 0.345 s), the device's setup does not: 0.25 s (0.0.5) and
+  0.29-0.32 s (m1) at 4 devices. m1 is no faster: gathering 55-64 % of the rows in random order with 4 threads a
+  device costs about what the pageable copy of all of them did. Kept only if the trace below finds the gather's cost.
+- The index on device 0 moves between 0.38 and 1.40 s from one call to the next (same input): at 4 devices it is
+  as large as the search. The host's putting of results grows with devices (0.12 -> 0.23 s; 4 threads a device,
+  rows written in input order).
+- The earlier table (4.26 / 2.59 / 2.81 s) was knn() end to end (`bench_multi.py`, its checks and copies); the
+  parts here leave those out.
+
+### Trace of m1 (job 55511694, `$M/trace.sh`, snap m2t = m1 + ENG_TRACE)
+
+ENG_TRACE=1 prints each device's phases (ms from the start of its run()); `bench_devs.py` now also prints the index's
+parts. sh04-11n09, 4 L40S, t10m as above. The second 4-device call (ms):
+
+| device | allocations | page-locked buffers | gather (host) | k_resid etc. | result buffers | batches | last put |
+|---|---|---|---|---|---|---|---|
+| 0 (rows kept) | 15 | - | k_rows_by 20 | 24 | 58 | 499 | 5 |
+| 1 | 13 | 33 | 153 | 57 | 70 | 375 | 7 |
+| 2 | 13 | 26 | 159 | 37 | 45 | 371 | 4 |
+| 3 | 13 | 30 | 135 | 28 | 41 | 365 | 9 |
+
+- The index's own copy of X is the noise: upload 0.24, 0.25, 0.33, 0.35, 0.76, 1.02, 1.02, 1.06 s over the 8 calls
+  (about 1 s on the first large call of a process); k-means 0.04, the rest 0.06, the calibration rows 0.05 s every
+  time. One `cudaMemcpy2D` from pageable memory.
+- The gather of m1 (the threads' time alone) does not get faster with threads: 4 a device 124-145 ms, 8 a device
+  115-230 ms, 16 a device 107-245 ms (all devices at once). Each device gathers 5.5-6.4 M of the 10 M rows.
+- "result buffers" is mostly the page-locked result buffers (two batches of an eighth of the device's rows: 113 MB a
+  device at 4 devices, 450 MB at 1; 125 ms there).
+- Device 0's batches take 499 ms against 365-375 ms on the others; at 2 devices both take about 670 ms.
+- The search's call takes about 130 ms (4 devices) and 70 ms (1 device) past the last device's "last put"; the
+  freeing of the buffers is the likely part (measured next).
+
+### m3: X read once, copied to every device during the index
+
+eng_index takes the device list. The host's threads copy X in input order, rows padded, into two page-locked buffers
+of 16 MB in turn, and each buffer goes to every device (`cudaMemcpyAsync`) while the other is filled: one read of X
+for all devices, no 2D copy from pageable memory. Every device keeps its copy (Kept: one per device); its run() puts
+it in sorted order with k_rows_by, as device 0 did alone. The search without kept rows (tests) copies X the same way.
+The m1 gather is gone. Device memory: each device holds X twice during k_rows_by, as device 0 did in 0.0.5.
+
+Job 55583106 (`$M/trace2.sh`, snap m3t, sh04-11n09, the same node as the trace above): the suite 25 passed; every
+count's result equal to the first count's.
+
+| devices | total | index | (upload) | budget | search | (setup | cells | search | host) |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 2.347 | 0.738 | 0.564 | 0.109 | 1.500 | 0.030 | 0.059 | 1.139 | 0.121 |
+| 2 | 1.747 | 0.733 | 0.557 | 0.106 | 0.908 | 0.031 | 0.033 | 0.609 | 0.146 |
+| 3 | 1.257 | 0.287 | 0.117 | 0.108 | 0.862 | 0.032 | 0.024 | 0.432 | 0.127 |
+| 4 | 1.177 | 0.294 | 0.123 | 0.115 | 0.768 | 0.038 | 0.037 | 0.344 | 0.149 |
+| 4 | 1.183 | 0.300 | 0.129 | 0.104 | 0.779 | 0.034 | 0.020 | 0.344 | 0.170 |
+
+- 4 devices: 1.18 s against 1.40 (0.0.5) and 1.38-1.39 (m1). The copy of X to all 4 devices took 0.12-0.13 s
+  where 0.0.5's copy to one took 0.24-1.06 s; the setup of devices 1-3 is the kernel k_rows_by (10 ms) now.
+- The copy still varies between calls: 0.56 s on the first two calls of the process above; with buffers of 8 MB
+  0.69, 0.69 (4 devices), 0.30 (1); of 64 MB 0.64, 0.43 (4), 0.16 (1). The order of the calls, not the number of
+  devices or the buffers' size, goes with it: the node is shared (other jobs' memory traffic). 16 MB stays.
+- Each device's run() (ms, first 4-device call): allocations 10-12, k_rows_by 10, k_resid etc. 21-26, result
+  buffers 56 on the device that got there first and 146-149 on the other three, batches 449 there and 366-375 on the
+  others, freed 66-85 ms after its end. The page-locked result buffers (113 MB a device) are allocated one device
+  after the other (the driver's lock), and the first device's batches wait for the others' allocations.
+- One knn() call in a fresh process (`$M/cold.py`, 1 / 4 devices, cold then warm): 0.0.5 3.94 / 4.80 and 3.61 /
+  2.87 s; m3 3.73 / 3.65 and 3.42 / 2.70 s. knn() takes 1.5 s more than its parts: `_checked`'s
+  `np.isfinite(X).all()` and `np.abs(X).max()` (one thread, 2.5 GB of temporaries; 0.10 + 0.30 s per 10^8 values on
+  sh02-06n66), and the first call of a process about 0.7 s more (contexts).
+
 ## 0.0.5: a C interface (2026-12-08, branch `capi`)
 
 eca-olap (a Rust service that dlopens the engines) asked for the search without Python (its session
@@ -946,3 +1053,35 @@ Recall: brisc as above (scrub k 211: 0.98664); exact 1.0; slack 1.5 0.99959-0.99
 The import is numpy, scipy and numba. The pool keeps numba's cache per node and image (`NUMBA_CACHE_DIR`), so a node
 compiles once.
 
+
+### m5: the input check in C, the results back in pieces (snap m5t, sm_89)
+
+- **Input check**: `_checked` read X twice with numpy on one thread (`np.isfinite(X).all()`, `np.abs(X).max()`, 2.5 GB
+  of temporaries at 10M x 50). Now `en_unbounded` in `_knn.h`: one OpenMP pass over the bits, `(u & 0x7fffffff) >
+  0x58635fa9` (float 1e15 = 999999986991104, the largest float <= 1e15), so NaN, infinities and |x| > 1e15 are refused
+  exactly as before and no compiler option can let a NaN through. 10^8 values on sh02-06n66 (16 cores, shared): numpy
+  0.395 s; C 0.052 s on 1 thread, 0.021 s on 4, 0.012 s on 8. The test adds the edge values (the largest float <= 1e15
+  passes; the next float, -inf and NaN in the last value are refused).
+- **Results**: each device allocated two pinned buffers of two batches' results (113 MB at 4 devices, 450 MB at 1),
+  one device after the other under the driver's lock (about 150 ms on the critical path, 66-85 ms to free). Now two
+  buffers of about 8 MB per device; the host copies a batch's results piece by piece on a non-blocking stream (the
+  legacy default stream would wait for the next batch's search) and puts each piece in place while the next copies.
+- Job 55711548 (4 x L40S, sh04-01n12, 10M x 50, k 15, recall 0.95, compact): 25 tests pass. One knn() in a fresh
+  process, then a second (s):
+
+  | | 1 device cold | warm | 4 devices cold | warm |
+  |---|---|---|---|---|
+  | 0.0.5 | 3.70 | 3.54 | 3.81 | 2.62 |
+  | m3t | 3.62 | 3.79 | 2.89 | 2.72 |
+  | m4t | 3.77 | 3.57 | 2.95 | 2.58 |
+  | m5t | 2.39 | 2.18 | 1.95 | 1.39 |
+
+  - The input check was most of the gap: m5t's warm knn() on 4 devices (1.39 s) equals the sum of its parts in
+    bench_devs (1.38-1.39 s).
+  - m4t (each device's rows allocated in parallel threads) gains nothing cold over m3t (2.95 against 2.89 s):
+    **rejected**, back to the loop.
+  - Result buffers: from the end of k_resid to the loop's start 46 ms on 4 devices (the device buffers alone).
+  - Parts at 4 devices: index 0.74-0.75 (upload 0.57 of it, again the slow kind; 0.11 to one device in the same
+    process), budget 0.11, search 0.53-0.54 (search 0.345, the host's putting 0.134). At 1 device 1.76 s.
+- **0.0.6** = m5t without m4t's threads (the rows allocated one device after the other, as m3t) and without the
+  trace code (`ENG_TRACE`, `ENG_UPMB`).

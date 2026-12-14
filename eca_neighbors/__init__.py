@@ -13,7 +13,7 @@ import os
 import numpy as np
 import scipy.sparse as sp
 
-__version__ = "0.0.5"
+__version__ = "0.0.6"
 __all__ = ["knn", "knn_counts", "snn"]
 
 # target rows per k-means cell (the result does not depend on it, only the time): 512 is at most 5 % above the
@@ -78,7 +78,7 @@ def knn(X, k, num_threads=None, cell=CELL, approx=False, recall=0.95, compact=Fa
     and a build with CUDA (the PyPI wheels have it).
     devices (device "cuda"): None the current device, an int n the first n, or a list of device numbers; each holds
     all of X and searches its share of the rows. The result does not depend on them."""
-    X = _checked(X, k)
+    X = _checked(X, k, _threads(num_threads))
     if device == "cuda":
         return _gpu_knn(X, int(k), _threads(num_threads), int(cell), bool(approx), _recall(recall), bool(compact),
                         devices)
@@ -113,7 +113,7 @@ def _gpu_knn(X, k, threads, cell, approx, recall, compact, devices):
         if not devs or len(set(devs)) != len(devs) or not all(0 <= i < nd for i in devs):
             raise ValueError(f"devices must be distinct device numbers below {nd}, not {devices!r}")
     # the index and the calibration rows' exact neighbours on the GPU (the CPU's, bit for bit), the budget on the CPU
-    qid, rc, co, cen, ti, _, kept = _gpu.index(X, k, cell, threads, devs[0] if devs else -1, keep=True)
+    qid, rc, co, cen, ti, _, kept = _gpu.index(X, k, cell, threads, devs, keep=True)
     nbr, R, _ = _lib().calibrate(X, k, threads, qid, rc, co, cen, ti, recall)
     if R == 0:  # a small input: the exact search, as on the CPU
         return _lib().knn(X, k, threads, cell, compact, True, recall)[:2]
@@ -125,7 +125,7 @@ def knn_counts(X, k, marked, num_threads=None, cell=CELL, approx=False, recall=0
     per row (Scrublet: the simulated doublets). Returns int32 counts, the same for any num_threads and cell. Faster
     than counting knn()'s indices: neighbours the bounds already place among the k nearest need no double distance.
     approx, recall: as for knn(), the same neighbours as knn(approx=True) counted."""
-    X = _checked(X, k)
+    X = _checked(X, k, _threads(num_threads))
     marked = np.ascontiguousarray(marked, dtype=bool)
     if marked.shape != (X.shape[0],):
         raise ValueError("marked must hold one value per row of X")
@@ -142,7 +142,7 @@ def _recall(recall):
     return recall
 
 
-def _checked(X, k):
+def _checked(X, k, threads):
     """X as the search takes it (C-contiguous float32), refused when k or X do not fit."""
     X = np.ascontiguousarray(X, dtype=np.float32)
     if X.ndim != 2 or not 1 <= X.shape[1] <= 1024:
@@ -153,7 +153,7 @@ def _checked(X, k):
         raise ValueError(f"k is {k}, but must be >= 1 and < the number of rows ({n})")
     if n > 2**31 - 1:
         raise ValueError("too many rows")
-    if not np.isfinite(X).all() or np.abs(X).max() > 1e15:
+    if _lib().unbounded(X, threads):
         raise ValueError("X has NaN or infinite values, or values beyond 1e15 in magnitude")
     return X
 

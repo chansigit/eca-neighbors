@@ -31,7 +31,7 @@ extern "C" {
 
 int eca_neighbors_abi(void);
 
-/* the package version ("0.0.5"); a build from an unreleased commit adds it ("0.0.5+g1234567"); both builds the same */
+/* the package version ("0.0.6"); a build from an unreleased commit adds it ("0.0.6+g1234567"); both builds the same */
 const char *eca_neighbors_version(void);
 
 /* NULL when this build can run on this CPU, else why not */

@@ -21,6 +21,17 @@ cdef extern from "_knn.h" nogil:
     int en_plan(const float *X, int n, int d, int k, int threads, int cell, double recall, int64_t budget, int M,
                 int32_t *qid, int *Cp, int32_t **cop, float **cenp, int32_t **nbrp, int *Mp, int64_t *Rp,
                 int64_t *stats)
+    int64_t en_unbounded(const float *X, int64_t m, int threads)
+
+
+def unbounded(const float[:, ::1] X, int threads):
+    """How many values of X are NaN, infinite or beyond 1e15 in magnitude (en_unbounded in _knn.h)."""
+    cdef int64_t r
+    if X.shape[0] == 0:
+        return 0
+    with nogil:
+        r = en_unbounded(&X[0, 0], X.shape[0] * X.shape[1], threads)
+    return r
 
 
 def plan(const float[:, ::1] X, int k, int threads, int cell, double recall=0.95, int64_t budget=0, int ncells=64):

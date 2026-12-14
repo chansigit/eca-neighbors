@@ -122,6 +122,13 @@ def test_duplicates_tie_by_index_and_bad_input():
     ]:
         with pytest.raises(ValueError):
             knn(*bad)
+    E = np.zeros((300, 4), np.float32)
+    E[-1, -1] = -999999986991104.0  # the largest float <= 1e15 passes
+    knn(E, 3, num_threads=3)
+    for v in [1000000054099968.0, -np.inf, np.nan]:  # the next float, and in the last value
+        E[-1, -1] = v
+        with pytest.raises(ValueError):
+            knn(E, 3, num_threads=3)
 
 
 def test_compact_is_the_same_in_32_bits():

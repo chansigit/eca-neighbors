@@ -44,8 +44,9 @@ are ranked by the same double distances. The index and the 4,000 calibration row
 the (first) GPU, the row budget from them on the CPU, then the rows are searched on the GPUs.
 
 - `devices`: None the current device, an int n the first n, a list the devices named. Each holds all of X and
-  searches its share of the rows; the result does not depend on them. Each device loads X and prepares it whole,
-  so more devices pay off on large inputs only: 10M rows on 4 L40S took 4.26 / 2.59 / 2.81 s on 1 / 2 / 4.
+  searches its share of the rows; the result does not depend on them. X is read once and copied to every device
+  while the index is built (since 0.0.6): one knn() call on 10M x 50 rows (k 15) took 2.18 s on one L40S and 1.39 s
+  on four (0.0.5: 3.54 / 2.62 s).
 - Volta (sm_70) and newer; on Ampere (sm_80) and newer on the tensor cores in TF32 (`ECA_NEIGHBORS_CUDA_TF32=0`
   turns that off: the same result, slower). The CUDA runtime is linked in: only the driver is needed.
 - Device memory: X and the rows' differences from their cells' centres, each rows x dimensions (rounded up to 8) x
