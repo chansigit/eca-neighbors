@@ -23,7 +23,27 @@ Machine: the session's allocation on sh02-06n71 (Intel Xeon Gold 5118, 2.3 GHz, 
 with other jobs: the load is printed with every line. CPU seconds (process time) are the stable number; wall clock
 moves with the load.
 
-## Next: several GPUs (2026-12-09, branch `multi`)
+## Open: ideas not yet tried (2026-12-14, after 0.0.6)
+
+Measured on 10M x 50 rows (t10m), k 15, 4 x L40S unless said; the numbers are in the 0.0.6 section below.
+
+- **The upload to four GPUs varies, 0.12 to 0.57 s** (one GPU: 0.11 s in the same process). It moved with the call
+  order in one job and stayed slow in another; changing the pinned buffers' size (8 / 16 / 64 MB) did not help. The
+  L40S node has its 4 GPUs on 4 NUMA nodes (SNC4) and the two pinned buffers live on one of them. To try: time each
+  device's copies apart (events per device) to see whether one link or the host's packing is slow; a buffer pair per
+  NUMA node of the GPUs; or copy X to the first GPU only and from there to the others by peer copies (where peers
+  work). At 4 GPUs the upload is 0.57 of the 1.39 s total when slow.
+- **The host's putting of results in place, 0.134 s at 4 GPUs** (the search itself 0.345 s): the rows come back in
+  sorted order and the host scatters them to their input positions by qid. To try: scatter on the GPU into mapped
+  (zero-copy) host memory, or permute each piece on the GPU so that the host copies whole runs.
+- **One GPU: knn() 2.18 s against 1.76 s for its parts** (bench_devs in the same job). About 0.4 s outside the
+  timed parts on one GPU only (four GPUs: knn() = the parts). Not looked at yet: time knn() step by step on one GPU.
+- **The index runs on the first GPU only** (k-means 0.04, the rest 0.06, calibration 0.05 s at 10M rows): small now,
+  splitting it pays only at 1e8 rows; measure there first.
+- **The first call of a process** costs about 0.5 s more (CUDA contexts on every GPU). Allocating every GPU's rows
+  in parallel threads (m4t) did not help; creating the contexts while the host checks X might, untested.
+
+## 0.0.6: several GPUs (2026-12-09, branch `multi`)
 
 Owner: "要测多卡". Runs in `$GROUP_SCRATCH/chensj16/eca/runs/eca-neighbors-multi-20261209/` (`$M` below); builds by
 `eca-neighbors-gpu-20261207/build.sh` into its `snap/`.
